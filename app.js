@@ -301,19 +301,28 @@ function srKindCounts(rows, volList) {
   const flip = base.filter(hasFlippedSupport).length;
   return { all: base.length, intact: base.length - flip, flipped: flip };
 }
-/* 支撑危险分区展示（Liu 2026-12-15）：完好支撑分区在前、翻转支撑分区在后，
-   每分区标题显示只数与量能分布。入参是当前筛选（量能/类型/搜索）后的名单，
-   分区只数与量能分布都按这份名单算，标题数字与实际渲染一致；
-   筛选后为 0 只的分区由渲染层隐藏。 */
+/* 支撑危险总览+子分区（Liu 2026-12-15）：只保留完好支撑（翻转支撑
+   不再展示，数据管线与原站不动，仅工作台展示层去掉），一级分区
+   标题带总数；其下三个子分区全展开：放量、缩量、量能正常
+   （既非放量也非缩量，就是正好到了支撑点），子标题带只数，
+   一级总数 = 三个子分区只数之和。入参是当前名单（搜索后亦然），
+   各级只数都按这份名单算，标题数字与实际渲染一致。 */
 function srSections(list) {
-  return ['intact', 'flipped'].map(kind => {
+  return ['intact'].map(kind => {
     const rows = (list || []).filter(r => srSupportKind(r) === kind);
+    const subs = [
+      { key: 'expansion', label: '放量', rows: rows.filter(r => r.in_expansion_list) },
+      { key: 'contraction', label: '缩量', rows: rows.filter(r => r.in_contraction_list) },
+      { key: 'normal', label: '量能正常', rows: rows.filter(r => !r.in_expansion_list && !r.in_contraction_list) }
+    ];
     return {
       kind,
       label: kind === 'intact' ? '完好支撑' : '翻转支撑',
       rows,
-      expansion: rows.filter(r => r.in_expansion_list).length,
-      contraction: rows.filter(r => r.in_contraction_list).length
+      subs,
+      expansion: subs[0].rows.length,
+      contraction: subs[1].rows.length,
+      normal: subs[2].rows.length
     };
   });
 }
@@ -482,7 +491,7 @@ if (typeof document !== 'undefined') {
     if (sums) lastSums = sums; else sums = lastSums || {};
     const srNum = srInfo ? srInfo.count + ' <small>只危险</small>' : '—';
     const srDelta = srInfo
-      ? '<div class="delta gold">新增 ' + srInfo.newCount + ' 只 · A 股支撑</div>'
+      ? '<div class="delta gold">新增 ' + srInfo.newCount + ' 只 · A 股完好支撑</div>'
       : '<div class="delta muted">数据加载中</div>';
     $('moduleGrid').innerHTML =
       '<button type="button" class="card modcard" data-go="asset"><div class="label">' + ICONS.asset + '资产</div><div class="num">' + fmtMoney(sums.assetSum && sums.assetSum.total) + '</div><div class="delta ' + (sums.assetSum && sums.assetSum.todayPnl != null ? (sums.assetSum.todayPnl >= 0 ? 'up' : 'down') : 'muted') + '">' + (sums.assetSum && sums.assetSum.todayPnl != null ? '今日 ' + (sums.assetSum.todayPnl >= 0 ? '+' : '') + fmtMoney(sums.assetSum.todayPnl) : (sums.assetSum && sums.assetSum.total != null ? '今日 —' : '暂无数据')) + '</div></button>' +
@@ -709,7 +718,7 @@ if (typeof document !== 'undefined') {
      仅当两站快照日一致才标，不一致不标、绝不拿别的日期顶替）。
      A 股 + 美股都在；美股量能名单只含完好支撑，无标签就不标。 */
   const srState = {
-    view: 'danger', market: 'A', danger: 'support', volList: 'all', kind: 'all',
+    view: 'danger', market: 'A', danger: 'support',
     search: '', allSearch: '', zoneFilter: 'all'
   };
   const srCache = { orig: null, vol: null }; /* 每站 { manifest, A, US, errors } */
@@ -863,7 +872,7 @@ if (typeof document !== 'undefined') {
   function renderSrNotes() {
     $('srNotes').innerHTML =
       '<p>进入条件：收盘价在区内（距离 0），或离支撑区沿 ≤1%、离压力区沿 ≤3%。一只票可同时进两个细区。危险区是价格贴近区沿的位置提示，不是买卖信号。只显示当前市场。</p>' +
-      '<p>完好支撑指危险区里没有翻转区；翻转支撑指危险区里含有翻转区（同时有完好区的也归翻转支撑）。两类只数相加等于支撑危险区总数。</p>' +
+      '<p>完好支撑指危险区里没有翻转区。工作台支撑名单只展示完好支撑，翻转支撑不在此展示，摘要与分区只数均为完好口径。</p>' +
       '<p>入选价（仅 A 股支撑名单）：首次进入支撑危险区那天的收盘价，从 2026 年 12 月 14 日起记；离开名单再回来，按回来那天重新算。今日涨跌跟前一交易日比。</p>' +
       '<p>量能：R = 当日成交量 / 前 20 日均量。放量 R ≥ 1.5，缩量 R ≤ 0.7，只对支撑危险名单过滤（K 线不足 20 根的票 R 为空，不进量能名单）。美股量能只做完好支撑。历史回测（2026-05-29 → 2026-11-26，A 股）三臂全部亏损：原版 −8.43%、放量 −2.50%、缩量 −6.44%；美股分区暂无回测结果。名单不是买入建议。</p>' +
       '<p>图例：支撑区蓝色色带，压力区/翻转区橙色色带，第二道及更远支撑灰色虚线；K 线红涨绿跌，下方为成交量。区按冻结规格算出（摆动点前后各 5 根、区宽 ≤ 触碰时 ATR(14)、≥2 次触碰、破区只看收盘价越过区沿）。只画区，不打分、不给信号。</p>';
@@ -901,15 +910,9 @@ if (typeof document !== 'undefined') {
       b.classList.toggle('on', b.getAttribute('data-market') === srState.market));
     document.querySelectorAll('#srDangerSeg button').forEach(b =>
       b.classList.toggle('on', b.getAttribute('data-danger') === srState.danger));
-    document.querySelectorAll('#srVolSeg button').forEach(b =>
-      b.classList.toggle('on', b.getAttribute('data-vol') === srState.volList));
-    document.querySelectorAll('#srKindSeg button').forEach(b =>
-      b.classList.toggle('on', b.getAttribute('data-kind') === srState.kind));
     $('srDangerControls').classList.toggle('hidden', srState.view !== 'danger');
     $('srAllSection').classList.toggle('hidden', srState.view !== 'all');
     $('srHistorySection').classList.toggle('hidden', srState.view !== 'history');
-    $('srVolSeg').classList.toggle('hidden', srState.danger !== 'support');
-    $('srKindSeg').classList.toggle('hidden', !(srState.market === 'A' && srState.danger === 'support'));
     renderSrBanner();
     renderSrNotes();
     if (srState.view === 'all') { renderSrAll(); return; }
@@ -922,39 +925,35 @@ if (typeof document !== 'undefined') {
       return;
     }
     const c = srCounts(rows);
-    let list = srFilter(rows, srState);
+    /* 支撑侧只展示完好支撑（Liu 2026-12-15：翻转支撑不做了，
+       仅工作台展示层去掉，管线与原站不动）。摘要数字同步完好口径。 */
+    const intactRows = rows.filter(r => r.in_support_danger && !hasFlippedSupport(r));
+    const intactNew = intactRows.filter(r => r.is_new_danger).length;
+    const intactExp = intactRows.filter(r => r.in_expansion_list).length;
+    const intactCon = intactRows.filter(r => r.in_contraction_list).length;
+    let list = srFilter(rows, { market: srState.market, danger: srState.danger, volList: 'all', kind: 'all' });
+    if (srState.danger === 'support') list = list.filter(r => !hasFlippedSupport(r));
     const q = srState.search.trim().toLowerCase();
     if (q) list = list.filter(r => (r.symbol + ' ' + (r.name || '')).toLowerCase().includes(q));
     const marketLabel = srState.market === 'A' ? 'A 股' : '美股';
-    $('srSummary').innerHTML = '<b>' + marketLabel + '</b> · 支撑危险 <b>' + c.support + '</b> 只（新增 ' + c.supportNew +
-      ' · 完好 ' + c.intact + ' · 翻转 ' + c.flipped + '）· 压力危险 <b>' + c.resistance +
-      '</b> 只（新增 ' + c.resistanceNew + '）· 放量 <b>' + c.expansion + '</b> 只 · 缩量 <b>' + c.contraction +
-      '</b> 只 · 当前显示 <b>' + list.length + '</b> 只';
-    /* 支撑类型计数随量能筛选走；量能计数保持总量口径 */
-    const kc = srKindCounts(rows, srState.volList);
-    document.querySelectorAll('#srKindSeg button').forEach(b => {
-      const k = b.getAttribute('data-kind');
-      b.textContent = k === 'all' ? '全部（' + kc.all + '）'
-        : k === 'intact' ? '完好支撑（' + kc.intact + '）' : '翻转支撑（' + kc.flipped + '）';
-    });
-    document.querySelectorAll('#srVolSeg button').forEach(b => {
-      const k = b.getAttribute('data-vol');
-      b.textContent = k === 'all' ? '全部（' + c.support + '）'
-        : k === 'expansion' ? '放量（' + c.expansion + '）' : '缩量（' + c.contraction + '）';
-    });
-    if (!list.length) {
+    $('srSummary').innerHTML = '<b>' + marketLabel + '</b> · 完好支撑 <b>' + c.intact + '</b> 只（新增 ' + intactNew +
+      ' · 放量 ' + intactExp + ' · 缩量 ' + intactCon + ' · 量能正常 ' + (c.intact - intactExp - intactCon) +
+      '）· 压力危险 <b>' + c.resistance +
+      '</b> 只（新增 ' + c.resistanceNew + '）· 当前显示 <b>' + list.length + '</b> 只';
+    if (srState.danger === 'support') {
+      /* 总览+子分区全展开：完好支撑总数下分放量/缩量/量能正常，
+         子分区 0 只也保留标题看全貌；搜索时空子分区隐藏。 */
+      $('srCards').innerHTML = srSections(list).map(s =>
+        '<div class="srsection"><span class="srsection-title ' + s.kind + '">' + s.label + ' ' +
+        s.rows.length + '只</span></div>' +
+        s.subs.filter(sub => !q || sub.rows.length).map(sub =>
+          '<div class="srsubsection"><span class="srsubsection-title ' + sub.key + '">' + sub.label +
+          ' ' + sub.rows.length + '只</span></div>' +
+          sub.rows.map(srCardHtml).join('')
+        ).join('')
+      ).join('');
+    } else if (!list.length) {
       $('srCards').innerHTML = '<div class="empty">暂无进入该名单的票</div>';
-    } else if (srState.danger === 'support') {
-      /* 分区展示：完好分区在前、翻转分区在后；标题只数与量能分布
-         随当前筛选更新，筛选后 0 只的分区不显示。 */
-      $('srCards').innerHTML = srSections(list)
-        .filter(s => s.rows.length)
-        .map(s =>
-          '<div class="srsection"><span class="srsection-title ' + s.kind + '">' + s.label + ' ' +
-          s.rows.length + '只</span><span class="srsection-vol">放量 ' + s.expansion +
-          ' · 缩量 ' + s.contraction + '</span></div>' +
-          s.rows.map(srCardHtml).join('')
-        ).join('');
     } else {
       $('srCards').innerHTML = list.map(srCardHtml).join('');
     }
@@ -1155,7 +1154,7 @@ if (typeof document !== 'undefined') {
     try { await srLoading; } finally { srLoading = null; }
   }
 
-  /* 首页支压前 3 只：A 股支撑危险，按距支撑区由近到远，带量能标签。 */
+  /* 首页支压前 3 只：A 股完好支撑（翻转不展示），按距支撑区由近到远，带量能标签。 */
   function renderHomeSr() {
     const rows = mergedRows('A');
     if (!rows) {
@@ -1166,8 +1165,9 @@ if (typeof document !== 'undefined') {
       return;
     }
     const c = srCounts(rows);
-    renderModuleGrid({ count: c.support, newCount: c.supportNew });
-    const top = srFilter(rows, { market: 'A', danger: 'support', volList: 'all', kind: 'all' }).slice(0, 3);
+    const intactNew = rows.filter(r => r.in_support_danger && !hasFlippedSupport(r) && r.is_new_danger).length;
+    renderModuleGrid({ count: c.intact, newCount: intactNew });
+    const top = srFilter(rows, { market: 'A', danger: 'support', volList: 'all', kind: 'intact' }).slice(0, 3);
     $('homeSrList').innerHTML = top.length ? top.map(r => {
       const today = r.today_pct === null || r.today_pct === undefined ? '' : pctSpan(r.today_pct);
       return '<button type="button" class="row" data-symbol="' + esc(r.symbol) + '"><span><b>' +
@@ -1180,8 +1180,8 @@ if (typeof document !== 'undefined') {
         showView('sr'); showSrDetail(el.getAttribute('data-symbol'));
       });
     });
-    $('homeSrMore').textContent = c.support + ' 只 ›';
-    $('homeSrNote').textContent = '快照 ' + (srCache.orig.manifest.snapshot_date_a || '—') + ' · A 股支撑危险';
+    $('homeSrMore').textContent = c.intact + ' 只 ›';
+    $('homeSrNote').textContent = '快照 ' + (srCache.orig.manifest.snapshot_date_a || '—') + ' · A 股完好支撑';
   }
   $('homeSrMore').addEventListener('click', () => showView('sr'));
 
@@ -1320,15 +1320,6 @@ if (typeof document !== 'undefined') {
   }));
   document.querySelectorAll('#srDangerSeg button').forEach(b => b.addEventListener('click', () => {
     srState.danger = b.getAttribute('data-danger');
-    renderSr();
-  }));
-  document.querySelectorAll('#srVolSeg button').forEach(b => b.addEventListener('click', () => {
-    srState.volList = b.getAttribute('data-vol');
-    srState.kind = 'all'; /* 点量能看该量能全部名单，支撑类型重置，避免叠加后只剩交集 */
-    renderSr();
-  }));
-  document.querySelectorAll('#srKindSeg button').forEach(b => b.addEventListener('click', () => {
-    srState.kind = b.getAttribute('data-kind');
     renderSr();
   }));
   document.querySelectorAll('#histTypeSeg button').forEach(b => b.addEventListener('click', () => {
