@@ -79,6 +79,8 @@ a{text-decoration:none;color:inherit}
 .tag.exp{background:#fdecec;color:var(--up)}
 .tag.con{background:#e7f6ee;color:var(--down)}
 .tag.flip{background:#fdf0e4;color:#c26a1b}
+.tag.intact{background:#e8f0fe;color:#2563eb}
+.tag.flipped{background:#fdf0e4;color:#c26a1b}
 .tag.plain{background:#eef3f9;color:#6d84a3}
 .pctUp{color:var(--up);font-weight:700}
 .pctDown{color:var(--down);font-weight:700}

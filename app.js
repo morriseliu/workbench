@@ -273,6 +273,11 @@ async function testConnection(fetchFn, gistId, token, timeoutMs) {
 function hasFlippedSupport(r) {
   return (r.flipped_supports || []).some(z => z.distance <= 0.01 && z.hold_status !== 'invalid' && z.hold_status !== 'unverifiable');
 }
+/* 支撑类型（卡片显式标签用，与筛选同一口径）：
+   含有已托住的翻转区 = flipped（翻转支撑），否则 intact（完好支撑）。 */
+function srSupportKind(r) {
+  return hasFlippedSupport(r) ? 'flipped' : 'intact';
+}
 function srCounts(rows) {
   const all = rows || [];
   const sup = all.filter(r => r.in_support_danger);
@@ -339,7 +344,7 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srCounts, srKindCounts, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srFilter, mergeVolInfo, tradingDaysBetween };
 }
 
 if (typeof document !== 'undefined') {
@@ -795,6 +800,12 @@ if (typeof document !== 'undefined') {
     else if (r.in_contraction_list) tags += '<span class="tag con">缩量</span>';
     return tags;
   }
+  /* 支撑类型显式标签：每只支撑危险票标明完好/翻转，与筛选同一口径。 */
+  function kindTagHtml(r) {
+    return srSupportKind(r) === 'flipped'
+      ? '<span class="tag flipped">翻转支撑</span>'
+      : '<span class="tag intact">完好支撑</span>';
+  }
 
   function renderSrBanner() {
     const el = $('srBanner');
@@ -861,7 +872,8 @@ if (typeof document !== 'undefined') {
     const today = showEntry && r.today_pct !== null && r.today_pct !== undefined
       ? ' <span class="muted" style="font-size:12.5px">今日</span> ' + pctSpan(r.today_pct) : '';
     return '<button type="button" class="srcard" data-symbol="' + esc(r.symbol) + '">' +
-      '<div class="top"><span class="name">' + esc(r.symbol) + ' ' + esc(r.name || '') + volTagsHtml(r) + '</span>' +
+      '<div class="top"><span class="name">' + esc(r.symbol) + ' ' + esc(r.name || '') +
+      (danger === 'support' ? kindTagHtml(r) : '') + volTagsHtml(r) + '</span>' +
       '<span class="close">' + (r.close === null || r.close === undefined ? '数据未取到' : r.close.toFixed(2) + ' ' + cur) + today + '</span></div>' +
       '<div class="meta">' + meta.join(' · ') + '</div>' + near + '</button>';
   }
@@ -1130,7 +1142,7 @@ if (typeof document !== 'undefined') {
     $('homeSrList').innerHTML = top.length ? top.map(r => {
       const today = r.today_pct === null || r.today_pct === undefined ? '' : pctSpan(r.today_pct);
       return '<button type="button" class="row" data-symbol="' + esc(r.symbol) + '"><span><b>' +
-        esc(r.symbol) + ' ' + esc(r.name || '') + '</b>' + volTagsHtml(r) + '</span>' +
+        esc(r.symbol) + ' ' + esc(r.name || '') + '</b>' + kindTagHtml(r) + volTagsHtml(r) + '</span>' +
         '<span class="r">' + today + '<br><span class="sub">距支撑 ' + fmtPct(r.nearest_support_distance) + '</span></span></button>';
     }).join('') : '<div class="empty">暂无支撑危险的票</div>';
     document.querySelectorAll('#homeSrList .row').forEach(el => {
