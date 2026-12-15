@@ -169,7 +169,15 @@ function roundMoney(n){ return Math.round((+n||0)*100)/100; }
 function cents(n){ return Math.round((+n||0)*100); }
 function money(n, cur){ const c=cur||'CNY'; const sym={CNY:'¥',USD:'$',HKD:'HK$',USDT:'USDT '}; return (sym[c]||(c+' '))+fmt(n); }
 function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
-function closeM(id){ byId(id).classList.remove('show'); }
+/* 弹窗打开期间后台刷新不得重渲染/关弹窗/丢表单：renderAll 延后到弹窗关闭后执行 */
+let pendingRender=false;
+function anyModalOpen(){
+  return !!(rootEl && rootEl.querySelector && rootEl.querySelector('.modal-ov.show,.q-ov.show'));
+}
+function closeM(id){
+  byId(id).classList.remove('show');
+  if(pendingRender && !anyModalOpen()){ pendingRender=false; renderAll(); }
+}
 function openM(id){ byId(id).classList.add('show'); }
 
 function normSym(raw,type){
@@ -1027,8 +1035,9 @@ const RATE_PARSERS={
 };
 /** 把一次拉到的汇率写进 S.rates（连同更新时间和来源）；USDT 与 USD 同价 */
 function applyRates(fresh,sourceName){
+  const changed=S.rates.USD!==fresh.USD||S.rates.HKD!==fresh.HKD;
   S.rates.USD=fresh.USD; S.rates.USDT=fresh.USD; S.rates.HKD=fresh.HKD;
-  S.rates.updatedAt=Date.now(); S.rates.source=sourceName;
+  if(changed){ S.rates.updatedAt=Date.now(); S.rates.source=sourceName; }
   return S.rates;
 }
 function rateTimeStr(ts){
@@ -1087,8 +1096,12 @@ let quoteRefreshAt=0;
 async function refreshQuotes(manual){
   const isManual=manual!==false;
   const nowMs=Date.now();
+  /* 自动刷新与旧站一致：仅进入模块/切回前台/手动触发，非手动 30 秒节流；
+     弹窗打开时不刷，避免重渲染打断填写（关闭后下次触发再刷）。 */
+  if(!isManual && anyModalOpen()) return;
   if(!isManual && nowMs-quoteRefreshAt<30000) return;
   quoteRefreshAt=nowMs;
+  const beforeQuote=JSON.stringify(S.positions.map(p=>[p.price,p.prevClose,p.quoteDate,p.priceError]))+'|'+JSON.stringify([S.rates.USD,S.rates.HKD]);
   const btn=byId('btnRef');
   if(isManual&&btn){ btn.disabled=true; const sp=btn.querySelector('span'); if(sp) sp.textContent='刷新中…'; }
   try{
@@ -1098,8 +1111,14 @@ async function refreshQuotes(manual){
     const r=await updateOne(p);
     if(r.ok) ok++; else { fail++; fails.push((p.name||p.symbol)+': '+r.msg); }
   }
-  S.lastRefresh=Date.now();
-  save(); renderAll();
+  const afterQuote=JSON.stringify(S.positions.map(p=>[p.price,p.prevClose,p.quoteDate,p.priceError]))+'|'+JSON.stringify([S.rates.USD,S.rates.HKD]);
+  /* 价格/汇率没变就不写 lastRefresh、不保存不同步，避免秒级保存→同步→重渲染循环；
+     手动刷新或距上次超过 5 分钟才更新刷新时间。 */
+  if(isManual || afterQuote!==beforeQuote || nowMs-(S.lastRefresh||0)>5*60e3){
+    S.lastRefresh=Date.now();
+    save();
+  }
+  renderAll();
   await syncFx();
   if(isManual){
     const rateNote=fr.ok?'':'\n汇率拉取失败，用上次汇率';
@@ -1475,6 +1494,7 @@ function applyFxSnapshot(acc, snap){
 let fxSyncing=false;
 async function syncFx(opts){
   opts=opts||{};
+  if(!opts.manual && anyModalOpen()) return {ok:false, deferred:true};
   const accs=fxAccounts().filter(a=>!a.fx||a.fx.bound!==false);
   if(!accs.length) return {ok:false, empty:true};
   if(fxSyncing) return {ok:false, busy:true};
@@ -2830,6 +2850,7 @@ function gfStartPoll(){
   gfPollTimer=setInterval(()=>{ if(document.visibilityState==='visible') gfPollQuotes(); }, 12000);
 }
 async function gfPollQuotes(){
+  if(anyModalOpen()) return; /* 弹窗打开时暂停合约轮询渲染，关闭后下一轮恢复 */
   if(document.visibilityState==='hidden' || (navigator.onLine===false)){
     const meta=gfMeta(); meta.quoteErr=navigator.onLine===false?'离线，显示上次价格':'页面在后台，已暂停刷新';
     renderGateFunding(); return;
@@ -2860,6 +2881,7 @@ async function gfPollQuotes(){
 
 function renderGateFunding(){
   const el=byId('gateBody'); if(!el) return;
+  if(anyModalOpen()){ pendingRender=true; return; }
   const legs=gfLegs();
   const fees=gfFees().slice().sort((a,b)=>(+b.t)-(+a.t));
   const allRows=gfRows();
@@ -2970,7 +2992,7 @@ function renderGateFunding(){
       <div class="item-r"><div class="item-pnl ${(+f.amount||0)>=0?'up':'down'}">${esc(gfFmtU(+f.amount||0))}</div></div></div>
       <div class="btn-row"><button type="button" class="btn-sm" onclick="WBAssetAct.gfOpenFee('${f.id}')">编辑</button><button type="button" class="btn-sm dan" onclick="WBAssetAct.gfDeleteFee('${f.id}')">删除</button></div></div>`;
   });
-  el.innerHTML=html;
+  if(el._lastHtml!==html){ el._lastHtml=html; el.innerHTML=html; }
 }
 function gfSelfCheck(){
   const errs=[];
@@ -3284,6 +3306,7 @@ function gfSelfCheck(){
 
 function renderAll(){
   if(!rootEl) return;
+  if(anyModalOpen()){ pendingRender=true; return; }
   const keepY=(typeof window!=='undefined'&&rootEl.isConnected&&!rootEl.closest('.hidden'))?window.scrollY:0;
   const inv=investValue(), debt=debtValue();
   const mix=assetTotals();
@@ -3760,9 +3783,9 @@ function showDay(ds){
 
 function fillSelects(){
   const la=byId('ledAcc');
-  if(la) la.innerHTML=S.accounts.filter(a=>!isInvestAcc(a)&&!isFxAcc(a)).map(a=>`<option value="${a.id}">${esc(a.name)}</option>`).join('')||'<option value="">请先添加账户</option>';
+  if(la){ const v=la.value; la.innerHTML=S.accounts.filter(a=>!isInvestAcc(a)&&!isFxAcc(a)).map(a=>`<option value="${a.id}">${esc(a.name)}</option>`).join('')||'<option value="">请先添加账户</option>'; if(v) la.value=v; }
   const dp=byId('dcaPos');
-  if(dp) dp.innerHTML=S.positions.filter(p=>p.type==='fund').map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')||'<option value="">请先添加基金持仓</option>';
+  if(dp){ const v=dp.value; dp.innerHTML=S.positions.filter(p=>p.type==='fund').map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')||'<option value="">请先添加基金持仓</option>'; if(v) dp.value=v; }
 }
 
 // ===== CRUD =====
@@ -4309,7 +4332,7 @@ function openQuickUI(){
   qRenderAmt();
   qEl('qDone').classList.remove('show');
 }
-function closeQuickUI(){ var ov=qEl('quickOv'); if(ov) ov.classList.remove('show'); }
+function closeQuickUI(){ var ov=qEl('quickOv'); if(ov) ov.classList.remove('show'); if(pendingRender&&!anyModalOpen()){ pendingRender=false; renderAll(); } }
 function qSetType(t){
   qState.type=t;
   qEl('qSeg').classList.toggle('inc',t==='income');

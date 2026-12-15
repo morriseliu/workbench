@@ -105,7 +105,7 @@
 .mod-asset .btn-p:disabled{opacity:.5}
 .mod-asset .form-g{margin-bottom:12px}
 .mod-asset .form-g label{display:block;font-size:12.5px;font-weight:700;margin-bottom:6px;color:var(--muted)}
-.mod-asset .form-c{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:14px;font:inherit;font-size:16px;background:var(--field);color:var(--ink)}
+.mod-asset .form-c{width:100%;min-width:0;padding:13px 14px;border:1px solid var(--line);border-radius:14px;font:inherit;font-size:16px;background:var(--field);color:var(--ink)}
 .mod-asset .form-c:focus{outline:none;border-color:#b9cde4;box-shadow:0 0 0 3px var(--accent-soft)}
 .mod-asset .form-c::placeholder{color:var(--muted);opacity:1}
 .mod-asset select.form-c{appearance:none;-webkit-appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%237D90AB' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;padding-right:32px}
@@ -227,7 +227,9 @@
 /* 弹窗 */
 .mod-asset .modal-ov{position:fixed;inset:0;background:rgba(15,35,61,.45);display:flex;align-items:flex-end;justify-content:center;z-index:60;opacity:0;pointer-events:none;transition:opacity .3s}
 .mod-asset .modal-ov.show{opacity:1;pointer-events:auto}
-.mod-asset .modal{background:#fff;width:100%;max-width:560px;border:none;border-radius:26px 26px 0 0;padding:10px 20px calc(24px + env(safe-area-inset-bottom,0px));max-height:92vh;overflow-y:auto;transform:translateY(100%);transition:transform .4s var(--ease)}
+/* position/display 必须显式重置：外壳 style.css 的 .modal 是全屏 fixed flex 遮罩，
+   不重置会把弹窗内容子元素排成一行挤压（添加持仓弹窗手机错乱的根因） */
+.mod-asset .modal{position:relative;inset:auto;display:block;z-index:auto;background:#fff;width:100%;max-width:560px;border:none;border-radius:26px 26px 0 0;padding:10px 20px calc(24px + env(safe-area-inset-bottom,0px));max-height:92vh;overflow-y:auto;overflow-x:hidden;transform:translateY(100%);transition:transform .4s var(--ease)}
 .mod-asset .modal::before{content:"";display:block;width:36px;height:5px;border-radius:3px;background:var(--fill);margin:4px auto 10px}
 .mod-asset .modal-ov.show .modal{transform:translateY(0)}
 .mod-asset .modal-hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
@@ -239,7 +241,8 @@
 .mod-asset .detect{display:flex;align-items:flex-start;gap:8px;background:#eef4fb;border-radius:14px;padding:9px 12px;margin:-2px 0 12px}
 .mod-asset .det-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);margin-top:6px;flex-shrink:0}
 .mod-asset .det-dot.ok{background:var(--c-fund)}.mod-asset .det-dot.warn{background:var(--gold)}.mod-asset .det-dot.wait{background:var(--blue)}
-.mod-asset #pDetectText{flex:1;font-size:12.5px;color:var(--text2);line-height:1.45}
+.mod-asset #pDetectText{flex:1;min-width:0;font-size:12.5px;color:var(--text2);line-height:1.45}
+.mod-asset .detect .btn-sm{flex:none}
 .mod-asset .qa-kv{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .mod-asset .trade-hist summary{cursor:pointer;list-style:none}
 .mod-asset .trade-hist summary::-webkit-details-marker{display:none}

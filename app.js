@@ -531,6 +531,11 @@ if (typeof document !== 'undefined') {
       navigate: id => showView(id)
     };
   }
+  const remountTimers = {};
+  function moduleModalOpen(name) {
+    const box = $('mod-' + name);
+    return !!(box && box.querySelector('.modal-ov.show,.q-ov.show'));
+  }
   function mountModule(name, quick, force) {
     const mod = MODULES[name];
     const box = $('mod-' + name);
@@ -538,6 +543,13 @@ if (typeof document !== 'undefined') {
     /* 已挂载模块不重复挂载：重复挂载会重置模块内页签/滚动，
        并再次触发模块内自动刷新与同步。数据被同步/导入改动时才 force。 */
     if (mounted[name] && !quick && !force) return;
+    /* 同步/导入触发的 force 重挂载若撞上弹窗打开，延后到弹窗关闭，
+       否则整模块重写会关弹窗、丢正在填的表单。 */
+    if (force && !quick && mounted[name] && moduleModalOpen(name)) {
+      clearTimeout(remountTimers[name]);
+      remountTimers[name] = setTimeout(() => mountModule(name, false, true), 1000);
+      return;
+    }
     if (quick && mod.openQuick) mod.openQuick(box, moduleCtx(name));
     else mod.mount(box, moduleCtx(name));
     mounted[name] = true;
