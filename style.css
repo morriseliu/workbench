@@ -67,6 +67,11 @@ a{text-decoration:none;color:inherit}
 .summary{font-size:13.5px;color:#33527a;padding:2px 4px 12px;line-height:1.6}
 .summary b{font-weight:800}
 .srcards{display:grid;grid-template-columns:1fr;gap:11px}
+.srsection{grid-column:1/-1;display:flex;align-items:baseline;gap:10px;padding:8px 4px 0}
+.srsection-title{font-size:16px;font-weight:800}
+.srsection-title.intact{color:#2563eb}
+.srsection-title.flipped{color:#c26a1b}
+.srsection-vol{font-size:13px;color:#4a6486}
 .srcard{background:#fff;border-radius:18px;box-shadow:0 5px 18px rgba(18,58,109,.07);padding:15px 17px;text-align:left;width:100%}
 .srcard .top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
 .srcard .name{font-size:15.5px;font-weight:800}

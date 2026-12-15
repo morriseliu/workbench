@@ -301,6 +301,22 @@ function srKindCounts(rows, volList) {
   const flip = base.filter(hasFlippedSupport).length;
   return { all: base.length, intact: base.length - flip, flipped: flip };
 }
+/* 支撑危险分区展示（Liu 2026-12-15）：完好支撑分区在前、翻转支撑分区在后，
+   每分区标题显示只数与量能分布。入参是当前筛选（量能/类型/搜索）后的名单，
+   分区只数与量能分布都按这份名单算，标题数字与实际渲染一致；
+   筛选后为 0 只的分区由渲染层隐藏。 */
+function srSections(list) {
+  return ['intact', 'flipped'].map(kind => {
+    const rows = (list || []).filter(r => srSupportKind(r) === kind);
+    return {
+      kind,
+      label: kind === 'intact' ? '完好支撑' : '翻转支撑',
+      rows,
+      expansion: rows.filter(r => r.in_expansion_list).length,
+      contraction: rows.filter(r => r.in_contraction_list).length
+    };
+  });
+}
 /* 名单筛选（合并单视图）：market A/US，danger support/resistance，
    volList all/expansion/contraction（量能标签筛选，仅支撑侧），
    kind all/intact/flipped（仅 A 股支撑侧）。量能字段由 mergeVolInfo 并入。 */
@@ -344,7 +360,7 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
 }
 
 if (typeof document !== 'undefined') {
@@ -926,9 +942,22 @@ if (typeof document !== 'undefined') {
       b.textContent = k === 'all' ? '全部（' + c.support + '）'
         : k === 'expansion' ? '放量（' + c.expansion + '）' : '缩量（' + c.contraction + '）';
     });
-    $('srCards').innerHTML = list.length
-      ? list.map(srCardHtml).join('')
-      : '<div class="empty">暂无进入该名单的票</div>';
+    if (!list.length) {
+      $('srCards').innerHTML = '<div class="empty">暂无进入该名单的票</div>';
+    } else if (srState.danger === 'support') {
+      /* 分区展示：完好分区在前、翻转分区在后；标题只数与量能分布
+         随当前筛选更新，筛选后 0 只的分区不显示。 */
+      $('srCards').innerHTML = srSections(list)
+        .filter(s => s.rows.length)
+        .map(s =>
+          '<div class="srsection"><span class="srsection-title ' + s.kind + '">' + s.label + ' ' +
+          s.rows.length + '只</span><span class="srsection-vol">放量 ' + s.expansion +
+          ' · 缩量 ' + s.contraction + '</span></div>' +
+          s.rows.map(srCardHtml).join('')
+        ).join('');
+    } else {
+      $('srCards').innerHTML = list.map(srCardHtml).join('');
+    }
     document.querySelectorAll('#srCards .srcard').forEach(el => {
       el.addEventListener('click', () => showSrDetail(el.getAttribute('data-symbol')));
     });
