@@ -1,0 +1,131 @@
+/* 个人工作台「复盘」模块 — 全部作用域在 .mod-review 下，复用外壳变量。 */
+.mod-review{
+  --rv-ink:var(--ink,#12233d);
+  --rv-navy:var(--navy,#0f2f57);
+  --rv-blue:var(--blue,#16457f);
+  --rv-gold:var(--gold,#b98a2e);
+  --rv-muted:var(--muted,#7d90ab);
+  --rv-line:var(--line,#e7eef6);
+  --rv-up:var(--up,#e5484d);
+  box-sizing:border-box;color:var(--rv-ink);
+  font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+}
+.mod-review *{box-sizing:border-box}
+.mod-review .rv-hidden{display:none!important}
+.mod-review .rv-spacer{flex:1}
+
+.mod-review .rv-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.mod-review .rv-search{
+  flex:1 1 180px;min-width:0;font-size:16px;padding:10px 14px;color:var(--rv-ink);
+  background:#fff;border:1px solid var(--rv-line);border-radius:999px;outline:none;
+}
+.mod-review .rv-search:focus{border-color:var(--rv-blue)}
+.mod-review .rv-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;
+  font-size:14px;line-height:1.2;padding:9px 15px;color:var(--rv-navy);
+  background:#fff;border:1px solid var(--rv-line);border-radius:999px;cursor:pointer;
+  font-family:inherit;white-space:nowrap;transition:border-color .15s,background .15s;
+}
+.mod-review .rv-btn:hover{border-color:var(--rv-blue)}
+.mod-review .rv-btn.rv-primary{background:var(--rv-navy);border-color:var(--rv-navy);color:#fff}
+.mod-review .rv-btn.rv-primary:hover{background:var(--rv-blue)}
+.mod-review .rv-btn.rv-danger{color:var(--rv-up);border-color:#f3c6c7}
+.mod-review .rv-btn.rv-small{font-size:13px;padding:6px 12px;color:var(--rv-muted)}
+.mod-review .rv-btn.rv-small:hover{color:var(--rv-navy)}
+.mod-review .rv-file-btn.rv-disabled{opacity:.45;pointer-events:none}
+
+.mod-review .rv-chips{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 8px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.mod-review .rv-chips::-webkit-scrollbar{display:none}
+.mod-review .rv-chip{
+  white-space:nowrap;border-radius:999px;padding:7px 15px;font-size:14px;font-family:inherit;
+  background:#fff;border:1px solid var(--rv-line);color:var(--rv-ink);cursor:pointer;
+}
+.mod-review .rv-chip .rv-n{opacity:.6;font-size:12px;margin-left:5px}
+.mod-review .rv-chip.rv-active{background:var(--rv-navy);border-color:var(--rv-navy);color:#fff}
+.mod-review .rv-part-actions{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+
+.mod-review .rv-list{display:grid;grid-template-columns:1fr;gap:12px}
+@media(min-width:900px){
+  .mod-review .rv-list{grid-template-columns:repeat(auto-fill,minmax(300px,1fr));align-items:start}
+}
+.mod-review .rv-card{
+  background:#fff;border:1px solid var(--rv-line);border-radius:18px;padding:16px 18px;cursor:pointer;
+  box-shadow:0 2px 10px rgba(15,47,87,.05);transition:border-color .15s,box-shadow .15s;
+}
+.mod-review .rv-card:hover{border-color:#cfdff2;box-shadow:0 6px 20px rgba(15,47,87,.09)}
+.mod-review .rv-card h3{margin:0 0 5px;font-size:16px;line-height:1.45;color:var(--rv-navy)}
+.mod-review .rv-date{color:var(--rv-muted);font-size:12.5px}
+.mod-review .rv-tag{
+  display:inline-block;background:#faf3e2;color:var(--rv-gold);font-size:12px;
+  border-radius:999px;padding:2px 9px;margin-left:8px;vertical-align:2px;font-weight:400;
+}
+.mod-review .rv-card p{
+  margin:8px 0 0;color:#42597a;font-size:14px;line-height:1.6;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.mod-review .rv-card-thumbs{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap}
+.mod-review .rv-card-thumb{
+  width:72px;height:72px;object-fit:cover;border-radius:12px;border:1px solid var(--rv-line);display:block;cursor:zoom-in;
+}
+.mod-review .rv-empty{
+  grid-column:1/-1;display:flex;flex-direction:column;align-items:center;gap:14px;
+  background:#fff;border:1px dashed #cfdff2;border-radius:18px;padding:36px 18px;
+  color:var(--rv-muted);font-size:14px;
+}
+
+.mod-review .rv-modal{
+  position:fixed;inset:0;background:rgba(10,28,52,.45);z-index:900;
+  display:flex;align-items:flex-end;justify-content:center;
+}
+.mod-review .rv-sheet{
+  background:#fff;width:100%;max-width:640px;max-height:92dvh;overflow-y:auto;
+  border-radius:22px 22px 0 0;padding:22px 20px calc(20px + env(safe-area-inset-bottom));
+}
+@media(min-width:700px){
+  .mod-review .rv-modal{align-items:center;padding:20px}
+  .mod-review .rv-sheet{border-radius:22px}
+}
+.mod-review .rv-sheet-title{margin:0 0 16px;font-size:19px;color:var(--rv-navy)}
+.mod-review .rv-field{display:block;font-size:13.5px;color:var(--rv-muted);margin-bottom:13px}
+.mod-review .rv-field input[type=text],
+.mod-review .rv-field input[type=date],
+.mod-review .rv-field select,
+.mod-review .rv-field textarea{
+  width:100%;margin-top:6px;font-size:16px;padding:10px 12px;color:var(--rv-ink);
+  border:1px solid var(--rv-line);border-radius:12px;font-family:inherit;background:#fff;outline:none;
+  line-height:1.55;resize:vertical;
+}
+.mod-review .rv-field input:focus,
+.mod-review .rv-field select:focus,
+.mod-review .rv-field textarea:focus{border-color:var(--rv-blue)}
+.mod-review .rv-row{display:flex;gap:12px}
+.mod-review .rv-row .rv-field{flex:1;min-width:0}
+.mod-review .rv-meta{font-size:13px;color:var(--rv-muted);line-height:1.7;margin-bottom:8px}
+.mod-review .rv-sheet-btns{display:flex;gap:10px;align-items:center;margin-top:16px;flex-wrap:wrap}
+
+.mod-review .rv-img-block{margin-bottom:13px}
+.mod-review .rv-img-head{
+  display:flex;justify-content:space-between;align-items:center;
+  font-size:13.5px;color:var(--rv-muted);margin-bottom:9px;
+}
+.mod-review .rv-thumb-row{display:flex;gap:10px;flex-wrap:wrap}
+.mod-review .rv-thumb{position:relative;width:84px;height:84px}
+.mod-review .rv-thumb img{
+  width:100%;height:100%;object-fit:cover;border-radius:12px;border:1px solid var(--rv-line);
+  cursor:zoom-in;display:block;
+}
+.mod-review .rv-thumb-del{
+  position:absolute;top:-7px;right:-7px;width:24px;height:24px;padding:0;border-radius:50%;
+  background:rgba(10,28,52,.68);color:#fff;border:none;font-size:15px;line-height:1;cursor:pointer;
+}
+
+.mod-review .rv-lightbox{
+  position:fixed;inset:0;background:rgba(5,15,30,.94);z-index:1000;
+  display:flex;align-items:center;justify-content:center;
+}
+.mod-review .rv-lightbox-img{max-width:100vw;max-height:100dvh;object-fit:contain}
+.mod-review .rv-lightbox-close{
+  position:fixed;top:calc(12px + env(safe-area-inset-top));right:14px;width:40px;height:40px;padding:0;
+  border-radius:50%;background:rgba(255,255,255,.18);color:#fff;border:none;
+  font-size:22px;line-height:1;cursor:pointer;z-index:1001;
+}

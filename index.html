@@ -11,6 +11,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="工作台">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="asset.css">
+<link rel="stylesheet" href="trade.css">
+<link rel="stylesheet" href="review.css">
 </head>
 <body>
 <div class="shell">
@@ -39,13 +42,13 @@
     <section class="view" id="view-home">
       <div class="hero">
         <div class="label">资产总额</div>
-        <div class="herorow"><span class="heronum">—</span><span class="muted">资产模块待搬入</span></div>
+        <div class="herorow"><span class="heronum" id="heroTotal">—</span><span class="muted" id="heroDelta"></span></div>
       </div>
       <div class="grid" id="moduleGrid"></div>
       <div class="quick">
-        <a class="qbtn" href="https://morriseliu.github.io/asset-manager/" target="_blank" rel="noopener">记一笔</a>
-        <a class="qbtn alt" href="https://morriseliu.github.io/cognition-review/" target="_blank" rel="noopener">记一条复盘</a>
-        <a class="qbtn alt" href="https://morriseliu.github.io/mt5-journal/" target="_blank" rel="noopener">导入截图</a>
+        <button class="qbtn" id="quickAsset" type="button">记一笔</button>
+        <button class="qbtn alt" id="quickReview" type="button">记一条复盘</button>
+        <button class="qbtn alt" id="quickTrade" type="button">导入截图</button>
       </div>
       <div class="section">
         <div class="sectitle">支压今日危险 <button class="morelink" id="homeSrMore" type="button"></button></div>
@@ -54,14 +57,10 @@
       </div>
     </section>
 
-    <!-- 占位模块 -->
-    <section class="view hidden" id="view-placeholder">
-      <div class="card placeholder">
-        <div class="phname" id="phName"></div>
-        <div class="muted">待搬入工作台</div>
-        <a class="qbtn phbtn" id="phOpen" href="#" target="_blank" rel="noopener">打开旧站</a>
-      </div>
-    </section>
+    <!-- 资产 / 交易 / 复盘模块 -->
+    <section class="view hidden" id="view-asset"><div id="mod-asset"></div></section>
+    <section class="view hidden" id="view-trade"><div id="mod-trade"></div></section>
+    <section class="view hidden" id="view-review"><div id="mod-review"></div></section>
 
     <!-- 支压 -->
     <section class="view hidden" id="view-sr">
@@ -148,6 +147,10 @@
       <button class="ghostbtn" id="btnTestConnection" type="button">测试连接</button>
     </div>
     <div class="testresult" id="testResult"></div>
+    <div class="btnrow">
+      <button class="ghostbtn" id="btnImportLegacy" type="button">导入旧数据文件</button>
+      <input id="legacyFile" type="file" accept=".json,application/json" class="hidden">
+    </div>
     <div class="btnrow end">
       <button class="ghostbtn" id="btnCloseSettings" type="button">关闭</button>
     </div>
@@ -167,6 +170,9 @@
   </div>
 </div>
 
+<script src="asset.js"></script>
+<script src="trade.js"></script>
+<script src="review.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

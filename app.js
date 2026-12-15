@@ -437,34 +437,137 @@ if (typeof document !== 'undefined') {
     });
     $('view-home').classList.toggle('hidden', id !== 'home');
     $('view-sr').classList.toggle('hidden', id !== 'sr');
-    const ph = OLD_SITES[id];
-    $('view-placeholder').classList.toggle('hidden', !ph);
-    if (ph) {
-      $('phName').textContent = ph.name;
-      $('phOpen').href = ph.url;
-      $('pageTitle').textContent = NAV.find(n => n.id === id).label;
-    } else {
-      $('pageTitle').textContent = id === 'sr' ? '支压模型' : '工作台';
-    }
+    ['asset', 'trade', 'review'].forEach(m =>
+      $('view-' + m).classList.toggle('hidden', id !== m));
+    $('pageTitle').textContent = id === 'sr' ? '支压模型'
+      : id === 'home' ? '工作台' : NAV.find(n => n.id === id).label;
     if (id === 'sr') ensureSrData();
+    if (id === 'home') renderHome();
+    if (MODULES[id]) mountModule(id);
     if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
     window.scrollTo(0, 0);
   }
 
   /* ---- 首页模块卡片 ---- */
-  function renderModuleGrid(srInfo) {
+  function renderModuleGrid(srInfo, sums) {
+    if (srInfo) lastSrInfo = srInfo; else srInfo = lastSrInfo;
+    if (sums) lastSums = sums; else sums = lastSums || {};
     const srNum = srInfo ? srInfo.count + ' <small>只危险</small>' : '—';
     const srDelta = srInfo
       ? '<div class="delta gold">新增 ' + srInfo.newCount + ' 只 · A 股支撑</div>'
       : '<div class="delta muted">数据加载中</div>';
     $('moduleGrid').innerHTML =
-      '<button type="button" class="card modcard" data-go="asset"><div class="label">' + ICONS.asset + '资产</div><div class="num">—</div><div class="delta muted">待搬入</div></button>' +
-      '<button type="button" class="card modcard" data-go="trade"><div class="label">' + ICONS.trade + '交易</div><div class="num">—</div><div class="delta muted">待搬入</div></button>' +
-      '<button type="button" class="card modcard" data-go="review"><div class="label">' + ICONS.review + '认知复盘</div><div class="num">—</div><div class="delta muted">待搬入</div></button>' +
+      '<button type="button" class="card modcard" data-go="asset"><div class="label">' + ICONS.asset + '资产</div><div class="num">' + fmtMoney(sums.assetSum && sums.assetSum.total) + '</div><div class="delta ' + (sums.assetSum && sums.assetSum.todayPnl != null ? (sums.assetSum.todayPnl >= 0 ? 'up' : 'down') : 'muted') + '">' + (sums.assetSum && sums.assetSum.todayPnl != null ? '今日 ' + (sums.assetSum.todayPnl >= 0 ? '+' : '') + fmtMoney(sums.assetSum.todayPnl) : (sums.assetSum && sums.assetSum.total != null ? '今日 —' : '暂无数据')) + '</div></button>' +
+      '<button type="button" class="card modcard" data-go="trade"><div class="label">' + ICONS.trade + '交易 · 本月</div><div class="num ' + (sums.tradeSum && sums.tradeSum.count ? (sums.tradeSum.monthPnl >= 0 ? 'up' : 'down') : '') + '">' + (sums.tradeSum && sums.tradeSum.count ? fmtMoney(sums.tradeSum.monthPnl, '$') : '—') + '</div><div class="delta muted">' + (sums.tradeSum && sums.tradeSum.count ? '共 ' + sums.tradeSum.count + ' 笔' : '暂无数据') + '</div></button>' +
+      '<button type="button" class="card modcard" data-go="review"><div class="label">' + ICONS.review + '认知复盘</div><div class="num">' + (sums.reviewSum ? sums.reviewSum.count + ' <small>条</small>' : '—') + '</div><div class="delta muted">' + (sums.reviewSum && sums.reviewSum.count ? '点开记录' : '暂无数据') + '</div></button>' +
       '<button type="button" class="card modcard" data-go="sr"><div class="label">' + ICONS.sr + '支压 · 今日</div><div class="num">' + srNum + '</div>' + srDelta + '</button>';
     document.querySelectorAll('#moduleGrid .modcard').forEach(c => {
       c.addEventListener('click', () => showView(c.getAttribute('data-go')));
     });
+  }
+
+
+  /* ---- 资产/交易/复盘模块 ---- */
+  const MODULES = (typeof window !== 'undefined' && window.WBModules) || {};
+  const mounted = {};
+  function moduleCtx(name) {
+    return {
+      getData: () => state.modules[name] || null,
+      setData: data => {
+        if (!data || typeof data !== 'object') return;
+        data.updatedAt = Date.now();
+        state.modules[name] = data;
+        persist().then(() => scheduleSync());
+        renderHome();
+      },
+      toast: msg => setStatus(msg),
+      navigate: id => showView(id)
+    };
+  }
+  function mountModule(name, quick) {
+    const mod = MODULES[name];
+    const box = $('mod-' + name);
+    if (!mod || !box) return;
+    if (quick && mod.openQuick) mod.openQuick(box, moduleCtx(name));
+    else mod.mount(box, moduleCtx(name));
+    mounted[name] = true;
+  }
+  function fmtMoney(v, cur) {
+    if (v == null || !isFinite(v)) return '—';
+    const sign = v < 0 ? '-' : '';
+    return sign + (cur || '¥') + Math.abs(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  }
+  function renderHome() {
+    let assetSum = { total: null, todayPnl: null };
+    let tradeSum = { monthPnl: 0, count: 0 };
+    let reviewSum = { count: 0 };
+    try { if (MODULES.asset) assetSum = MODULES.asset.summary(state.modules.asset); } catch (e) {}
+    try { if (MODULES.trade) tradeSum = MODULES.trade.summary(state.modules.trade); } catch (e) {}
+    try { if (MODULES.review) reviewSum = MODULES.review.summary(state.modules.review); } catch (e) {}
+    $('heroTotal').textContent = fmtMoney(assetSum.total);
+    const hd = $('heroDelta');
+    if (assetSum.todayPnl == null) { hd.textContent = state.modules.asset ? '' : '暂无资产数据'; hd.className = 'muted'; }
+    else {
+      hd.textContent = '今日 ' + (assetSum.todayPnl >= 0 ? '+' : '') + fmtMoney(assetSum.todayPnl).replace('¥', '¥');
+      hd.className = assetSum.todayPnl >= 0 ? 'up' : 'down';
+    }
+    renderModuleGrid(lastSrInfo, { assetSum, tradeSum, reviewSum });
+  }
+  let lastSrInfo = null;
+  let lastSums = null;
+  $('quickAsset').addEventListener('click', () => { showView('asset'); mountModule('asset', true); });
+  $('quickReview').addEventListener('click', () => { showView('review'); mountModule('review', true); });
+  $('quickTrade').addEventListener('click', () => { showView('trade'); mountModule('trade', true); });
+
+  /* 旧数据导入：文件自动识别归属模块；同步时同 Gist 里的旧文件在模块为空时自动导入 */
+  const LEGACY_FILES = { asset: 'asset-manager-data.json', trade: 'mt5-journal-data.json', review: 'cognition-review-data.json' };
+  function tryImportLegacy(obj) {
+    for (const name of ['asset', 'trade', 'review']) {
+      const mod = MODULES[name];
+      if (!mod || !mod.importLegacy) continue;
+      let data = null;
+      try { data = mod.importLegacy(obj); } catch (e) { data = null; }
+      if (data) {
+        data.updatedAt = Date.now();
+        state.modules[name] = data;
+        return name;
+      }
+    }
+    return null;
+  }
+  $('btnImportLegacy').addEventListener('click', () => $('legacyFile').click());
+  $('legacyFile').addEventListener('change', async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      const obj = JSON.parse(await f.text());
+      const name = tryImportLegacy(obj);
+      if (!name) { setStatus('无法识别这个数据文件'); return; }
+      await persist(); scheduleSync(); renderHome();
+      if (mounted[name]) mountModule(name);
+      setStatus('旧数据已导入：' + NAV.find(n => n.id === name).label);
+    } catch (err) { setStatus('导入失败：' + err.message); }
+  });
+  async function importLegacyFromGist(gist, fetchRawText) {
+    const files = (gist && gist.files) || {};
+    let imported = [];
+    for (const name of ['asset', 'trade', 'review']) {
+      if (state.modules[name]) continue; /* 只在模块为空时导入，绝不覆盖已有数据 */
+      const mod = MODULES[name];
+      if (!mod || !mod.importLegacy) continue;
+      try {
+        let data = null;
+        if (name === 'review' && Object.keys(files).some(n => n.indexOf('cognition-review-data') === 0)) {
+          data = mod.importLegacy({ files });
+        } else if (files[LEGACY_FILES[name]]) {
+          const text = await gistFileText(files[LEGACY_FILES[name]], fetchRawText);
+          data = mod.importLegacy(JSON.parse(text));
+        }
+        if (data) { data.updatedAt = Date.now(); state.modules[name] = data; imported.push(name); }
+      } catch (e) { /* 旧文件损坏不阻断同步 */ }
+    }
+    return imported;
   }
 
   /* ---- 设置与同步 ---- */
@@ -512,6 +615,7 @@ if (typeof document !== 'undefined') {
       const gist = await r.json();
       const remote = await readGistState(gist, fetchRawText);
       if (remote) state = mergeState(state, remote);
+      await importLegacyFromGist(gist, fetchRawText);
       const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
       const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
         method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
@@ -519,6 +623,8 @@ if (typeof document !== 'undefined') {
       });
       if (!w.ok) throw httpSyncError('写入', w.status);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
+      renderHome();
+      if (MODULES[curView] && mounted[curView]) mountModule(curView);
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
       return true;
     } catch (e) {
@@ -1209,6 +1315,8 @@ if (typeof document !== 'undefined') {
     const p = prefs();
     if (p.srMarket === 'A' || p.srMarket === 'US') srState.market = p.srMarket;
     setStatus(store.getMode() === 'ls' ? '本机存储受限' : '');
+    renderHome();
+    if (MODULES[curView]) mountModule(curView);
   }).catch(() => {
     setStatus('加载失败');
   });

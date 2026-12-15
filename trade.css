@@ -1,0 +1,260 @@
+/* 个人工作台 · 交易模块。全部作用域在 .mod-trade 下，复用外壳变量。
+   盈亏色沿用外壳语义：--up（红）= 盈利，--down（绿）= 亏损。 */
+.mod-trade{--mt-ink:var(--ink,#12233d);--mt-navy:var(--navy,#0f2f57);--mt-blue:var(--blue,#16457f);
+  --mt-gold:var(--gold,#b98a2e);--mt-muted:var(--muted,#7d90ab);--mt-line:var(--line,#e7eef6);
+  --mt-up:var(--up,#e5484d);--mt-down:var(--down,#12a150);
+  color:var(--mt-ink);font-size:15px;line-height:1.5;-webkit-text-size-adjust:100%}
+.mod-trade *{box-sizing:border-box}
+.mod-trade [hidden]{display:none!important}
+.mod-trade button,.mod-trade input,.mod-trade select,.mod-trade textarea{font:inherit;color:inherit}
+.mod-trade .num{font-variant-numeric:tabular-nums}
+.mod-trade .pos{color:var(--mt-up)}
+.mod-trade .neg{color:var(--mt-down)}
+.mod-trade .muted{color:var(--mt-muted)}
+.mod-trade .small{font-size:.8rem}
+.mod-trade .mt8{margin-top:8px}
+.mod-trade .mt12{margin-top:12px}
+.mod-trade .mb12{margin-bottom:12px}
+.mod-trade .hint{color:var(--mt-muted);font-size:.78rem;margin-top:6px}
+.mod-trade .empty{text-align:center;color:var(--mt-muted);padding:40px 10px}
+.mod-trade .empty.small{padding:20px 10px}
+.mod-trade .empty .em{font-size:2.2rem;margin-bottom:6px}
+
+/* 模块内导航 */
+.mod-trade .tabs{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;background:#e9f0f8;
+  border-radius:16px;padding:4px;margin-bottom:14px;position:sticky;top:8px;z-index:15}
+.mod-trade .tabs::-webkit-scrollbar{display:none}
+.mod-trade .tab{flex:1;white-space:nowrap;border:0;background:none;padding:9px 10px;border-radius:12px;
+  font-size:14px;font-weight:700;color:#6d84a3;cursor:pointer}
+.mod-trade .tab.on{background:#fff;color:var(--mt-navy);box-shadow:0 3px 10px rgba(18,58,109,.12)}
+
+/* 卡片 */
+.mod-trade .card{background:#fff;border-radius:20px;box-shadow:0 6px 22px rgba(18,58,109,.08);
+  padding:18px;margin-bottom:14px}
+.mod-trade .card.notes{white-space:pre-wrap;font-size:.88rem;box-shadow:none;border:1px solid var(--mt-line)}
+.mod-trade .card-title{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.mod-trade .card-title h2{font-size:1rem;font-weight:800;color:var(--mt-navy)}
+.mod-trade .card-title .sub{color:var(--mt-muted);font-size:.8rem}
+.mod-trade .grid2{display:grid;grid-template-columns:1fr;gap:0 14px}
+@media (min-width:860px){.mod-trade .grid2{grid-template-columns:1fr 1fr}}
+
+/* 账户 / 总盈亏 */
+.mod-trade .acct-hero{border-top:3px solid var(--mt-gold)}
+.mod-trade .acct-k{color:var(--mt-muted);font-size:.82rem}
+.mod-trade .acct-bal{font-size:1.9rem;font-weight:800;letter-spacing:-.02em;white-space:nowrap;line-height:1.15;margin-top:2px}
+.mod-trade .acct-metrics{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.mod-trade .acct-metrics .m{display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:12px;align-items:baseline}
+.mod-trade .acct-metrics .k{color:var(--mt-muted);font-size:.82rem;white-space:nowrap}
+.mod-trade .acct-metrics .v{justify-self:end;text-align:right;white-space:nowrap;font-size:1.05rem;font-weight:750}
+.mod-trade .hero{background:linear-gradient(150deg,var(--mt-blue),var(--mt-navy));color:#fff}
+.mod-trade .hero .label{font-size:.78rem;font-weight:600;letter-spacing:.06em;opacity:.85}
+.mod-trade .hero .big{font-size:2.4rem;font-weight:800;letter-spacing:-.03em;line-height:1.1}
+.mod-trade .hero .big.pos,.mod-trade .hero .big.neg{color:#fff}
+.mod-trade .hero-top{display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
+.mod-trade .hero .row{display:flex;gap:16px;flex-wrap:wrap;font-size:.85rem;margin-top:8px;opacity:.96}
+.mod-trade .spark{width:156px;flex:none;color:var(--mt-gold)}
+.mod-trade .spark svg{width:156px;height:52px;display:block}
+.mod-trade .spark-k{text-align:right;font-size:.68rem;color:rgba(255,255,255,.8)}
+@media (max-width:640px){
+  .mod-trade .hero-top{flex-direction:column;align-items:stretch;gap:8px}
+  .mod-trade .hero .big{font-size:2.05rem}
+  .mod-trade .spark{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .mod-trade .spark svg{width:132px;height:36px}
+}
+
+/* 周期胶囊 / 统计 */
+.mod-trade .chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;margin-bottom:12px;scrollbar-width:none}
+.mod-trade .chips::-webkit-scrollbar{display:none}
+.mod-trade .chip{flex:none;padding:7px 14px;border-radius:999px;border:1px solid var(--mt-line);
+  background:#fff;color:var(--mt-muted);font-size:.85rem;font-weight:650;cursor:pointer}
+.mod-trade .chip.on{background:linear-gradient(135deg,var(--mt-blue),var(--mt-navy));border-color:transparent;
+  color:#fff;box-shadow:0 6px 16px rgba(15,47,87,.28)}
+.mod-trade .stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
+@media (min-width:720px){.mod-trade .stats{grid-template-columns:repeat(4,1fr)}}
+.mod-trade .stat{background:#fff;border-radius:16px;box-shadow:0 5px 18px rgba(18,58,109,.07);padding:12px 14px}
+.mod-trade .stat .k{color:var(--mt-muted);font-size:.74rem;font-weight:600}
+.mod-trade .stat .v{font-size:1.28rem;font-weight:800;margin-top:4px;letter-spacing:-.02em;line-height:1.1}
+.mod-trade .stat .h{color:var(--mt-muted);font-size:.72rem;margin-top:2px}
+.mod-trade .chart-box{position:relative;height:230px}
+.mod-trade .chart-box.tall{height:260px}
+
+/* 盈亏日历 */
+.mod-trade .cal-head{display:flex;align-items:center;gap:8px}
+.mod-trade .cal-title{min-width:84px;text-align:center;font-weight:700}
+.mod-trade .icon-btn{width:38px;height:38px;border-radius:12px;border:1px solid var(--mt-line);
+  background:#fff;display:grid;place-items:center;cursor:pointer;font-size:1rem;color:var(--mt-blue)}
+.mod-trade .icon-btn.big{width:44px;height:44px;flex:none}
+.mod-trade .cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.mod-trade .cal-wd{text-align:center;color:var(--mt-muted);font-size:.7rem;padding-bottom:2px}
+.mod-trade .cal-cell{aspect-ratio:1/1;border-radius:9px;background:#f4f8fd;display:flex;flex-direction:column;
+  justify-content:space-between;padding:4px 5px;font-size:.64rem;overflow:hidden;border:1px solid transparent}
+.mod-trade .cal-cell .d{color:var(--mt-muted)}
+.mod-trade .cal-cell .p{font-weight:700;font-size:.66rem;text-align:right;white-space:nowrap}
+.mod-trade .cal-cell.empty{background:transparent;aspect-ratio:auto;padding:0;border:0}
+.mod-trade .cal-cell.today{border-color:var(--mt-gold)}
+.mod-trade .cal-sum{display:flex;justify-content:space-between;color:var(--mt-muted);font-size:.82rem;margin-top:10px}
+
+/* 表格 / 行 */
+.mod-trade .tbl-wrap{overflow-x:auto}
+.mod-trade table.mini{width:100%;border-collapse:collapse;font-size:.85rem}
+.mod-trade table.mini th,.mod-trade table.mini td{padding:8px 6px;border-bottom:1px solid var(--mt-line);text-align:right;white-space:nowrap}
+.mod-trade table.mini th:first-child,.mod-trade table.mini td:first-child{text-align:left}
+.mod-trade table.mini th{color:var(--mt-muted);font-weight:500;font-size:.74rem}
+.mod-trade .list-row{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:12px 0;border-bottom:1px solid var(--mt-line)}
+.mod-trade .list-row:last-child{border-bottom:0}
+.mod-trade .list-row .t{font-weight:600}
+.mod-trade .list-row .d{color:var(--mt-muted);font-size:.8rem}
+.mod-trade .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:.85rem}
+.mod-trade .kv dt{color:var(--mt-muted)}
+.mod-trade .kv dd{text-align:right;word-break:break-all;margin:0}
+.mod-trade .detail-pnl{font-size:1.4rem;font-weight:800}
+
+/* 记录列表 */
+.mod-trade .toolbar{display:flex;gap:8px;margin-bottom:10px}
+.mod-trade .search{flex:1;position:relative}
+.mod-trade .search input{padding-left:34px}
+.mod-trade .search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);
+  width:16px;height:16px;color:var(--mt-muted)}
+.mod-trade .filters{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}
+@media (min-width:720px){.mod-trade .filters{grid-template-columns:repeat(4,1fr)}}
+.mod-trade .filter-reset-wrap{display:flex;align-items:flex-end}
+.mod-trade .summary-bar{display:flex;justify-content:space-between;color:var(--mt-muted);font-size:.82rem;margin:2px 2px 8px}
+.mod-trade .trade-list{display:grid;gap:8px}
+@media (min-width:860px){.mod-trade .trade-list{grid-template-columns:1fr 1fr}}
+.mod-trade .trade{background:#fff;border-radius:16px;box-shadow:0 5px 18px rgba(18,58,109,.07);
+  padding:12px 14px;display:grid;grid-template-columns:1fr auto;gap:2px 10px;cursor:pointer;position:relative;overflow:hidden}
+.mod-trade .trade::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--mt-line)}
+.mod-trade .trade.w::before{background:var(--mt-up)}
+.mod-trade .trade.l::before{background:var(--mt-down)}
+.mod-trade .trade .sym{font-weight:700;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mod-trade .trade .pnl{font-weight:800;text-align:right;font-size:1.05rem}
+.mod-trade .trade .meta{color:var(--mt-muted);font-size:.78rem}
+.mod-trade .trade .meta.r{text-align:right}
+.mod-trade .side{font-size:.72rem;font-weight:700;padding:1px 7px;border-radius:6px}
+.mod-trade .side.b{color:var(--mt-blue);background:rgba(22,69,127,.1)}
+.mod-trade .side.s{color:var(--mt-gold);background:rgba(185,138,46,.14)}
+.mod-trade .tags{display:flex;gap:4px;flex-wrap:wrap;grid-column:1/-1;margin-top:4px}
+.mod-trade .tag{font-size:.7rem;padding:1px 8px;border-radius:999px;background:#f4f8fd;
+  border:1px solid var(--mt-line);color:var(--mt-muted)}
+
+/* 表单 */
+.mod-trade label{display:block;font-size:.78rem;color:var(--mt-muted);margin-bottom:4px}
+.mod-trade input,.mod-trade select,.mod-trade textarea{width:100%;padding:11px 12px;background:#fbfdff;
+  border:1px solid var(--mt-line);border-radius:12px;font-size:16px;outline:none;-webkit-appearance:none;appearance:none}
+.mod-trade select{background-image:linear-gradient(45deg,transparent 50%,var(--mt-muted) 50%),
+  linear-gradient(135deg,var(--mt-muted) 50%,transparent 50%);
+  background-position:calc(100% - 16px) 50%,calc(100% - 11px) 50%;background-size:5px 5px;
+  background-repeat:no-repeat;padding-right:28px}
+.mod-trade select.auto-w{width:auto}
+.mod-trade input:focus,.mod-trade select:focus,.mod-trade textarea:focus{border-color:#b9cde4;
+  box-shadow:0 0 0 3px rgba(22,69,127,.12)}
+.mod-trade textarea{min-height:80px;resize:vertical}
+.mod-trade .form-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin-bottom:12px}
+@media (min-width:720px){.mod-trade .form-grid{grid-template-columns:repeat(3,1fr)}}
+.mod-trade .form-grid.compact{margin-bottom:8px}
+.mod-trade .form-grid .full{grid-column:1/-1}
+.mod-trade .full{grid-column:1/-1}
+.mod-trade .seg{display:flex;background:#e9f0f8;border-radius:13px;padding:3px}
+.mod-trade .seg button{flex:1;border:0;background:none;padding:8px;border-radius:10px;
+  color:#6d84a3;font-weight:700;cursor:pointer}
+.mod-trade .seg button.on{background:#fff;color:var(--mt-navy);box-shadow:0 3px 10px rgba(18,58,109,.12)}
+.mod-trade .seg button.on.b{background:var(--mt-blue);color:#fff}
+.mod-trade .seg button.on.s{background:var(--mt-gold);color:#fff}
+.mod-trade .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:11px 16px;
+  border-radius:13px;border:1px solid transparent;font-weight:700;cursor:pointer;font-size:.92rem;background:none}
+.mod-trade .btn:active{transform:scale(.98)}
+.mod-trade .btn:disabled{opacity:.5;pointer-events:none}
+.mod-trade .btn.small{padding:7px 12px;font-size:.82rem}
+.mod-trade .btn-primary{background:linear-gradient(135deg,var(--mt-blue),var(--mt-navy));color:#fff;
+  box-shadow:0 8px 18px rgba(15,47,87,.22)}
+.mod-trade .btn-danger{background:#fff;color:var(--mt-up);border-color:rgba(229,72,77,.45)}
+.mod-trade .btn-ghost{background:#fff;border-color:#cfdeee;color:var(--mt-blue)}
+.mod-trade .btn-block{width:100%}
+.mod-trade .btn-row{display:flex;gap:8px;flex-wrap:wrap}
+.mod-trade .btn-row .btn{flex:1;min-width:110px}
+.mod-trade .alert{padding:10px 12px;border-radius:12px;font-size:.85rem;margin-bottom:12px;border:1px solid}
+.mod-trade .alert-error{background:rgba(229,72,77,.08);border-color:rgba(229,72,77,.4);color:#b4232a}
+.mod-trade .alert-success{background:rgba(18,161,80,.08);border-color:rgba(18,161,80,.4);color:#0c7a3c}
+.mod-trade .alert-info{background:#eef4fb;border-color:#cfdeee;color:#33527a}
+
+/* 截图识别 / 导入预览 */
+.mod-trade .drop{border:2px dashed #cfdeee;border-radius:18px;padding:26px 16px;text-align:center;
+  cursor:pointer;background:#fbfdff}
+.mod-trade .drop.compact{padding:18px}
+.mod-trade .drop.over{border-color:var(--mt-blue);background:#eef4fb}
+.mod-trade .drop .em{font-size:2.4rem}
+.mod-trade .drop b{display:block;margin:4px 0;font-size:1rem;color:var(--mt-navy)}
+.mod-trade .progress{height:6px;background:#e9f0f8;border-radius:99px;overflow:hidden;margin:10px 0 4px}
+.mod-trade .progress>i{display:block;height:100%;width:0;border-radius:99px;
+  background:linear-gradient(90deg,var(--mt-blue),var(--mt-gold));transition:width .2s}
+.mod-trade .thumbs{display:flex;gap:8px;overflow-x:auto;margin:10px 0}
+.mod-trade .thumbs img{height:90px;border-radius:10px;border:1px solid var(--mt-line)}
+.mod-trade .review{display:grid;gap:8px}
+.mod-trade .review.scroll{max-height:340px;overflow:auto}
+.mod-trade .rv{border:1px solid var(--mt-line);border-radius:14px;padding:10px 12px;background:#fbfdff}
+.mod-trade .rv.dup{opacity:.62}
+.mod-trade .rv-top{display:flex;align-items:center;gap:8px}
+.mod-trade .rv-top input[type=checkbox]{width:22px;height:22px;flex:none;accent-color:var(--mt-blue);
+  -webkit-appearance:auto;appearance:auto;padding:0}
+.mod-trade .rv-pnl{margin-left:auto;font-weight:700}
+.mod-trade .badge{font-size:.7rem;font-weight:700;padding:2px 8px;border-radius:999px}
+.mod-trade .badge.new{background:rgba(18,161,80,.14);color:#0c7a3c}
+.mod-trade .badge.dup{background:#e9f0f8;color:var(--mt-muted)}
+.mod-trade .badge.maybe{background:rgba(185,138,46,.16);color:#8a6414}
+.mod-trade .badge.fix{background:rgba(22,69,127,.12);color:var(--mt-blue)}
+.mod-trade .rv-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
+.mod-trade .rv-grid .full{grid-column:1/-1}
+.mod-trade .rv-grid input,.mod-trade .rv-grid select{padding:7px 8px;font-size:14px;border-radius:9px}
+.mod-trade .rv-grid label{font-size:.68rem;margin-bottom:1px}
+.mod-trade .rv-meta{display:flex;align-items:center;gap:8px;color:var(--mt-muted);font-size:.78rem;margin-top:4px;flex-wrap:wrap}
+.mod-trade .rv-meta span:nth-child(2){margin-left:auto}
+.mod-trade .rv-edit{border:1px solid var(--mt-line);background:#fff;color:var(--mt-blue);
+  border-radius:8px;padding:2px 10px;font-size:.74rem;cursor:pointer}
+.mod-trade .rv-flags{color:#8a6414;font-size:.72rem;margin-top:4px}
+.mod-trade details summary{cursor:pointer;color:var(--mt-muted);font-size:.8rem}
+.mod-trade pre.raw{white-space:pre-wrap;font-size:.72rem;color:var(--mt-muted);background:#f4f8fd;
+  padding:8px;border-radius:10px;margin-top:6px;max-height:200px;overflow:auto}
+
+/* 订单截图 */
+.mod-trade .shot-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px}
+.mod-trade .shot-head h3{font-size:.92rem;font-weight:700}
+.mod-trade .shots{display:flex;gap:8px;flex-wrap:wrap}
+.mod-trade .shot-thumb{position:relative;width:104px;height:104px;flex:none;border-radius:12px;
+  overflow:hidden;border:1px solid var(--mt-line);background:#f4f8fd;cursor:pointer}
+.mod-trade .shot-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.mod-trade .shot-del{position:absolute;top:4px;right:4px;width:26px;height:26px;border-radius:50%;border:0;
+  background:rgba(15,35,61,.65);color:#fff;font-size:16px;line-height:1;cursor:pointer}
+.mod-trade .shot-add{width:104px;height:104px;flex:none;border-radius:12px;border:2px dashed #cfdeee;
+  background:#fbfdff;color:var(--mt-muted);cursor:pointer;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:2px;font-size:1.4rem}
+.mod-trade .shot-add span{font-size:.72rem}
+.mod-trade .shot-viewer{position:fixed;inset:0;z-index:70;background:rgba(10,22,40,.93);
+  display:grid;place-items:center;padding:12px}
+.mod-trade .shot-viewer img{max-width:100%;max-height:100%;border-radius:8px;object-fit:contain}
+
+/* 资金流水 */
+.mod-trade .cf{display:grid;grid-template-columns:minmax(0,1fr) max-content;
+  grid-template-areas:"main amt" "ops ops";gap:4px 12px;align-items:center;
+  padding:10px 0;border-bottom:1px solid var(--mt-line)}
+.mod-trade .cf:last-child{border-bottom:0}
+.mod-trade .cf-main{grid-area:main;min-width:0}
+.mod-trade .cf-date{font-weight:650}
+.mod-trade .cf-note{color:var(--mt-muted);font-size:.78rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mod-trade .cf-amt{grid-area:amt;white-space:nowrap;font-weight:800;font-size:1rem}
+.mod-trade .cf-ops{grid-area:ops;display:flex;justify-content:flex-end;gap:8px}
+.mod-trade .cf-ops .btn{min-width:64px}
+
+/* 详情弹层 */
+.mod-trade .sheet-mask{position:fixed;inset:0;background:rgba(15,35,61,.42);z-index:50;
+  display:flex;align-items:flex-end;justify-content:center}
+.mod-trade .sheet{width:100%;max-width:560px;background:#fff;border-radius:24px 24px 0 0;
+  padding:10px 18px calc(18px + env(safe-area-inset-bottom));max-height:88vh;overflow:auto}
+.mod-trade .sheet .grab{width:40px;height:5px;border-radius:9px;background:var(--mt-line);margin:0 auto 12px}
+@media (min-width:900px){
+  .mod-trade .sheet-mask{align-items:center}
+  .mod-trade .sheet{border-radius:24px}
+}
+@media (prefers-reduced-motion:reduce){
+  .mod-trade *{animation:none!important;transition:none!important}
+}
