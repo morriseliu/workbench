@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>工作台</title>
+<meta name="theme-color" content="#0f2f57">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="工作台">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">工作台</div>
+    <nav class="sidenav" id="sideNav"></nav>
+    <div class="sidefoot">
+      <div class="syncstate" id="syncStateSide"></div>
+      <button class="ghostbtn" id="btnSettingsSide" type="button">设置</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="head">
+      <h1 id="pageTitle">工作台</h1>
+      <div class="headright">
+        <span class="syncstate" id="syncState"></span>
+        <button class="iconbtn" id="btnSettings" type="button" aria-label="设置">
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>
+        </button>
+      </div>
+    </header>
+    <div class="statusline" id="statusLine"></div>
+
+    <!-- 首页 -->
+    <section class="view" id="view-home">
+      <div class="hero">
+        <div class="label">资产总额</div>
+        <div class="herorow"><span class="heronum">—</span><span class="muted">资产模块待搬入</span></div>
+      </div>
+      <div class="grid" id="moduleGrid"></div>
+      <div class="quick">
+        <a class="qbtn" href="https://morriseliu.github.io/asset-manager/" target="_blank" rel="noopener">记一笔</a>
+        <a class="qbtn alt" href="https://morriseliu.github.io/cognition-review/" target="_blank" rel="noopener">记一条复盘</a>
+        <a class="qbtn alt" href="https://morriseliu.github.io/mt5-journal/" target="_blank" rel="noopener">导入截图</a>
+      </div>
+      <div class="section">
+        <div class="sectitle">支压今日危险 <button class="morelink" id="homeSrMore" type="button"></button></div>
+        <div class="card listcard" id="homeSrList"><div class="empty">加载中…</div></div>
+        <div class="datanote" id="homeSrNote"></div>
+      </div>
+    </section>
+
+    <!-- 占位模块 -->
+    <section class="view hidden" id="view-placeholder">
+      <div class="card placeholder">
+        <div class="phname" id="phName"></div>
+        <div class="muted">待搬入工作台</div>
+        <a class="qbtn phbtn" id="phOpen" href="#" target="_blank" rel="noopener">打开旧站</a>
+      </div>
+    </section>
+
+    <!-- 支压 -->
+    <section class="view hidden" id="view-sr">
+      <div class="banner" id="srBanner">加载中…</div>
+      <div class="seg" id="srMarketSeg">
+        <button type="button" data-market="A">A 股</button>
+        <button type="button" data-market="US">美股</button>
+      </div>
+      <div class="seg" id="srViewSeg">
+        <button type="button" data-srview="danger">危险区</button>
+        <button type="button" data-srview="all">全部支压位</button>
+        <button type="button" data-srview="history">历史回顾</button>
+      </div>
+      <div id="srDangerControls">
+      <div class="seg" id="srDangerSeg">
+        <button type="button" data-danger="support">支撑危险</button>
+        <button type="button" data-danger="resistance">压力危险</button>
+      </div>
+      <div class="seg hidden" id="srVolSeg">
+        <button type="button" data-vol="all">全部</button>
+        <button type="button" data-vol="expansion">放量</button>
+        <button type="button" data-vol="contraction">缩量</button>
+      </div>
+      <div class="seg hidden" id="srKindSeg">
+        <button type="button" data-kind="all">全部</button>
+        <button type="button" data-kind="intact">完好支撑</button>
+        <button type="button" data-kind="flipped">翻转支撑</button>
+      </div>
+      <div class="srtools">
+        <input id="srSearch" type="search" placeholder="搜索代码 / 名称" autocomplete="off">
+        <button class="ghostbtn" id="srRefresh" type="button">刷新数据</button>
+      </div>
+      <div class="summary" id="srSummary"></div>
+      <div class="srcards" id="srCards"><div class="empty">加载中…</div></div>
+      </div>
+      <div id="srAllSection" class="hidden">
+        <div class="srtools">
+          <input id="srAllSearch" type="search" placeholder="搜索代码 / 名称" autocomplete="off">
+          <select id="srZoneFilter">
+            <option value="all">全部</option>
+            <option value="valid">有有效区</option>
+            <option value="none">无有效区</option>
+            <option value="weekly">含日周同价区</option>
+          </select>
+        </div>
+        <div class="summary" id="srAllCount"></div>
+        <div class="srcards" id="srAllCards"><div class="empty">加载中…</div></div>
+      </div>
+      <div id="srHistorySection" class="hidden">
+        <div class="seg" id="histTypeSeg">
+          <button type="button" data-hist="paper">纸面名单</button>
+          <button type="button" data-hist="volume">量能名单</button>
+        </div>
+        <div class="calhead">
+          <button class="ghostbtn" id="calPrev" type="button">‹ 上月</button>
+          <span id="calMonth"></span>
+          <button class="ghostbtn" id="calNext" type="button">下月 ›</button>
+        </div>
+        <div class="summary" id="calHint"></div>
+        <div class="calgrid" id="calGrid"></div>
+        <div class="summary" id="historyMeta"></div>
+        <div id="historyLists"></div>
+        <div class="datanote" id="historyNote"></div>
+      </div>
+      <div class="srnotes" id="srNotes"></div>
+    </section>
+  </main>
+
+  <nav class="bottomnav" id="bottomNav"></nav>
+</div>
+
+<!-- 设置 -->
+<div class="modal hidden" id="settingsModal">
+  <div class="sheet">
+    <div class="sheettitle">设置</div>
+    <label class="flabel" for="sGistId">私有 Gist ID</label>
+    <input id="sGistId" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <label class="flabel" for="sToken">GitHub Token（只需 gist 权限）</label>
+    <input id="sToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="btnrow">
+      <button class="primarybtn" id="btnSaveSettings" type="button">保存设置</button>
+      <button class="ghostbtn" id="btnCreateGist" type="button">自动创建 Gist</button>
+      <button class="ghostbtn" id="btnSyncNow" type="button">立即同步</button>
+      <button class="ghostbtn" id="btnTestConnection" type="button">测试连接</button>
+    </div>
+    <div class="testresult" id="testResult"></div>
+    <div class="btnrow end">
+      <button class="ghostbtn" id="btnCloseSettings" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 支压详情 -->
+<div class="modal hidden" id="detailModal">
+  <div class="sheet wide">
+    <div class="sheettitle" id="detailTitle"></div>
+    <div class="detailmeta" id="detailMeta"></div>
+    <canvas id="detailChart" width="860" height="420"></canvas>
+    <div id="detailZones"></div>
+    <div class="btnrow end">
+      <button class="ghostbtn" id="btnCloseDetail" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

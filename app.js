@@ -1,0 +1,1216 @@
+'use strict';
+/* 个人工作台 — 外壳 + 支压二合一（一期）。资产/交易/复盘模块后续搬入，先外链旧站。
+   数据存本机 IndexedDB + 用户自己的私有 Gist；Gist ID / token 只存在浏览器 localStorage。
+   支压数据直接取两站公开快照（只画区，无评分无信号，口径与两站一致）。 */
+const LS_DATA = 'workbench-data-v1';
+const LS_SETTINGS = 'workbench-settings-v1';
+const IDB_NAME = 'workbench-db';
+const IDB_STORE = 'kv';
+const IDB_KEY = 'state-v1';
+const GIST_FILE = 'workbench-data.json';
+const GIST_CHUNK_MAX_BYTES = 800 * 1024; /* Gist API 对 >1MB 文件截断内容，每块控制在 800KB 内 */
+const GIST_CHUNK_RE = /^workbench-data-(\d+)\.json$/;
+const GIST_MANIFEST_FORMAT = 'workbench-chunked-v1';
+
+const SR_SITES = {
+  orig: { label: '原版', base: 'https://morriseliu.github.io/support-resistance-zones/' },
+  vol: { label: '放量版', base: 'https://morriseliu.github.io/support-resistance-zones-volume/' }
+};
+const OLD_SITES = {
+  asset: { name: '资产管家', url: 'https://morriseliu.github.io/asset-manager/' },
+  trade: { name: 'MT5 交易复盘', url: 'https://morriseliu.github.io/mt5-journal/' },
+  review: { name: '认知复盘库', url: 'https://morriseliu.github.io/cognition-review/' }
+};
+
+/* 状态按模块命名空间存：modules.workbench 是外壳自身（偏好等），
+   asset/trade/review 为后续模块预留，搬入前为 null。每个模块带 updatedAt，
+   合并时逐模块取新的一份，互不覆盖。 */
+function emptyState() {
+  return {
+    version: 1,
+    modules: {
+      workbench: { prefs: { srMarket: 'A' }, updatedAt: 0 },
+      asset: null,
+      trade: null,
+      review: null
+    }
+  };
+}
+function isValidStateShape(s) {
+  return !!s && typeof s === 'object' && !!s.modules && typeof s.modules === 'object';
+}
+function mergeState(a, b) {
+  const out = emptyState();
+  const keys = new Set([...Object.keys(out.modules),
+    ...Object.keys((a && a.modules) || {}), ...Object.keys((b && b.modules) || {})]);
+  for (const k of keys) {
+    const ma = a && a.modules ? a.modules[k] : null;
+    const mb = b && b.modules ? b.modules[k] : null;
+    if (!ma) { out.modules[k] = mb || out.modules[k] || null; continue; }
+    if (!mb) { out.modules[k] = ma; continue; }
+    out.modules[k] = (mb.updatedAt || 0) > (ma.updatedAt || 0) ? mb : ma;
+  }
+  if (!out.modules.workbench || typeof out.modules.workbench !== 'object') {
+    out.modules.workbench = emptyState().modules.workbench;
+  }
+  if (!out.modules.workbench.prefs) out.modules.workbench.prefs = { srMarket: 'A' };
+  return out;
+}
+
+/* 同步诊断：token/Gist ID 粘贴时可能带入空格换行、全角字符、中文标点、零宽字符，
+   混进请求头会非法，fetch 发出前直接抛 TypeError，看起来像网络问题（已实测复现）。
+   全角字母数字先转半角救回来（全删会把整个 token 删空），其余只保留合法字符。 */
+function toHalfWidth(s) {
+  return s.replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\u3000/g, ' ');
+}
+function cleanCredential(v) { return toHalfWidth(String(v || '')).replace(/[^A-Za-z0-9_]/g, ''); }
+function cleanGistId(v) { return toHalfWidth(String(v || '')).replace(/[^A-Za-z0-9]/g, ''); }
+function isNetworkError(e) { return !!e && (e.name === 'TypeError' || e instanceof TypeError); }
+const NETWORK_ERROR_MSG = '连不上 GitHub，检查网络或代理后重试';
+function httpSyncError(step, status) {
+  let msg = step + '失败 HTTP ' + status;
+  if (status === 401 || status === 403) msg += '：token 无效或权限不够';
+  else if (status === 404) msg += '：Gist 不存在或 token 无权访问';
+  return new Error(msg);
+}
+async function fetchWithRetry(fetchFn, url, opts, sleepFn) {
+  try {
+    return await fetchFn(url, opts);
+  } catch (e) {
+    if (!isNetworkError(e)) throw e;
+    await (sleepFn || (ms => new Promise(r => setTimeout(r, ms))))(2000);
+    try {
+      return await fetchFn(url, opts);
+    } catch (e2) {
+      if (isNetworkError(e2)) throw new Error(NETWORK_ERROR_MSG);
+      throw e2;
+    }
+  }
+}
+
+/* Gist 同步切块：GIST_FILE 存清单，状态 JSON 切成多块同存一个 Gist。
+   单文件（GIST_FILE 直接是状态 JSON）也可读，下次同步自动转切块格式。 */
+function chunkFileName(i) { return 'workbench-data-' + String(i).padStart(3, '0') + '.json'; }
+function fnv1a(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+function splitTextByBytes(text, maxBytes) {
+  const chunks = [];
+  let start = 0, bytes = 0, i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i);
+    const chLen = cp > 0xFFFF ? 2 : 1;
+    const chBytes = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    if (bytes + chBytes > maxBytes && i > start) {
+      chunks.push(text.slice(start, i));
+      start = i; bytes = 0;
+    }
+    bytes += chBytes; i += chLen;
+  }
+  if (start < text.length || chunks.length === 0) chunks.push(text.slice(start));
+  return chunks;
+}
+function buildGistWritePayload(state, existingFileNames) {
+  const text = JSON.stringify(state);
+  const chunks = splitTextByBytes(text, GIST_CHUNK_MAX_BYTES);
+  const files = {};
+  files[GIST_FILE] = { content: JSON.stringify({ format: GIST_MANIFEST_FORMAT, chunks: chunks.length, length: text.length, hash: fnv1a(text) }) };
+  chunks.forEach((c, i) => { files[chunkFileName(i)] = { content: c }; });
+  for (const name of existingFileNames || []) {
+    if (GIST_CHUNK_RE.test(name) && !(name in files)) files[name] = null;
+  }
+  return { files };
+}
+async function gistFileText(file, fetchRawText) {
+  if (!file) return null;
+  if (file.truncated || typeof file.content !== 'string') {
+    if (file.raw_url && fetchRawText) return fetchRawText(file.raw_url);
+    throw new Error('远端数据不完整');
+  }
+  return file.content;
+}
+/* 读远端状态：无数据文件返回 null；单文件直接解析；切块按清单拼回并校验。
+   任何残缺/损坏都抛错，调用方中止同步，绝不拿本地数据覆盖远端。
+   只认工作台自己的文件，Gist 里其他应用的文件不碰。 */
+async function readGistState(gist, fetchRawText) {
+  const files = (gist && gist.files) || {};
+  const main = files[GIST_FILE];
+  if (!main) {
+    if (Object.keys(files).some(n => GIST_CHUNK_RE.test(n))) throw new Error('远端数据不完整');
+    return null;
+  }
+  const mainText = await gistFileText(main, fetchRawText);
+  let parsed;
+  try { parsed = JSON.parse(mainText); } catch (e) { throw new Error('远端数据损坏'); }
+  if (isValidStateShape(parsed)) return parsed;
+  if (!parsed || parsed.format !== GIST_MANIFEST_FORMAT || !Number.isInteger(parsed.chunks) || parsed.chunks < 1) {
+    throw new Error('远端数据损坏');
+  }
+  let text = '';
+  for (let i = 0; i < parsed.chunks; i++) {
+    const part = await gistFileText(files[chunkFileName(i)], fetchRawText);
+    if (typeof part !== 'string') throw new Error('远端数据不完整');
+    text += part;
+  }
+  if (text.length !== parsed.length || fnv1a(text) !== parsed.hash) throw new Error('远端数据损坏');
+  let state;
+  try { state = JSON.parse(text); } catch (e) { throw new Error('远端数据损坏'); }
+  if (!isValidStateShape(state)) throw new Error('远端数据损坏');
+  return state;
+}
+
+/* 存储层：io 由浏览器端注入（IndexedDB + localStorage），Node 测试注入假实现。
+   IndexedDB 有合法数据用它；无则读 localStorage 迁移；IndexedDB 不可用回退
+   localStorage（mode='ls'）。persistState 失败直接抛错，绝不静默。 */
+function createStore(io) {
+  let mode = null;
+  async function loadState() {
+    let idbValue = null, idbOk = true;
+    try { idbValue = await io.idbGet(); } catch (e) { idbOk = false; }
+    if (idbOk && isValidStateShape(idbValue)) {
+      mode = 'idb';
+      return { state: mergeState(emptyState(), idbValue), mode, migrated: false };
+    }
+    let raw = null;
+    try { raw = io.lsGet(); } catch (e) { raw = null; }
+    let state = emptyState(), migrated = false;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!isValidStateShape(parsed)) throw new Error('shape');
+        state = mergeState(emptyState(), parsed);
+        migrated = true;
+      } catch (e) {
+        try { io.lsBackupCorrupt(raw); } catch (_) {}
+        state = emptyState();
+      }
+    }
+    if (idbOk) {
+      try {
+        await io.idbPut(state);
+        mode = 'idb';
+        return { state, mode, migrated };
+      } catch (e) { /* 迁移写入失败：回退 localStorage */ }
+    }
+    mode = 'ls';
+    return { state, mode, migrated: false };
+  }
+  async function persistState(state) {
+    if (mode === 'idb') { await io.idbPut(state); return; }
+    io.lsSet(JSON.stringify(state));
+  }
+  return { loadState, persistState, getMode: () => mode };
+}
+
+function planAutoCreate(existingId) { return { needsConfirm: !!cleanGistId(existingId) }; }
+async function createGist(fetchFn, token, state, sleepFn) {
+  const headers = { 'Authorization': 'Bearer ' + cleanCredential(token), 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json' };
+  const payload = { description: '个人工作台数据', public: false, files: buildGistWritePayload(state, []).files };
+  const r = await fetchWithRetry(fetchFn, 'https://api.github.com/gists', { method: 'POST', headers, body: JSON.stringify(payload) }, sleepFn);
+  if (!r.ok) throw httpSyncError('创建', r.status);
+  const gist = await r.json();
+  if (!gist || !gist.id) throw new Error('创建失败：GitHub 未返回 Gist ID');
+  return gist.id;
+}
+
+/* 测试连接（分层诊断）：直连 / 带 token / token 长度前缀，区分卡在哪一层。 */
+async function fetchWithTimeout(fetchFn, url, opts, timeoutMs) {
+  const ms = timeoutMs || 8000;
+  const o = Object.assign({}, opts || {});
+  let ctrl = null, timedOut = false;
+  if (typeof AbortController !== 'undefined') { ctrl = new AbortController(); o.signal = ctrl.signal; }
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+      const err = new Error('timeout'); err.name = 'TimeoutError'; reject(err);
+    }, ms);
+  });
+  try {
+    return await Promise.race([fetchFn(url, o), timeout]);
+  } catch (e) {
+    if (timedOut) { const err = new Error('timeout'); err.name = 'TimeoutError'; throw err; }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function testConnection(fetchFn, gistId, token, timeoutMs) {
+  const id = cleanGistId(gistId), tk = cleanCredential(token);
+  let step1;
+  try {
+    const r = await fetchWithTimeout(fetchFn, 'https://api.github.com/', {}, timeoutMs);
+    step1 = '直连通 HTTP ' + r.status;
+  } catch (e) {
+    step1 = e && e.name === 'TimeoutError' ? '直连超时' : '直连不通（网络层）';
+  }
+  let step2;
+  if (!id) step2 = '带token未测（无Gist ID）';
+  else if (!tk) step2 = '带token未测（无token）';
+  else {
+    try {
+      const headers = { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/vnd.github+json' };
+      const r = await fetchWithTimeout(fetchFn, 'https://api.github.com/gists/' + encodeURIComponent(id), { headers }, timeoutMs);
+      if (r.status === 401 || r.status === 403) step2 = '带token通 HTTP ' + r.status + '（token问题）';
+      else if (r.status === 404) step2 = '带token通 HTTP 404（Gist不存在）';
+      else step2 = '带token通 HTTP ' + r.status;
+    } catch (e) {
+      step2 = e && e.name === 'TimeoutError' ? '带token超时' : '带token不通（网络层）';
+    }
+  }
+  const tokenPart = tk ? 'token ' + tk.length + '位 ' + tk.slice(0, 4) : 'token 未填';
+  const gistPart = 'Gist ID ' + id.length + '位';
+  return [step1, step2, tokenPart, gistPart].join(' · ');
+}
+
+/* ---- 支压口径（与两站一致，只展示事实） ----
+   危险距离：支撑 ≤1%，压力 ≤3%（2026-12-12 定，只改支撑）。
+   完好支撑 = 危险区里没有翻转区；翻转支撑 = 含有已托住的翻转区。
+   跌破区下沿的完好区不算；未托住/未验证的翻转区不算。 */
+function hasFlippedSupport(r) {
+  return (r.flipped_supports || []).some(z => z.distance <= 0.01 && z.hold_status !== 'invalid' && z.hold_status !== 'unverifiable');
+}
+function srCounts(rows) {
+  const all = rows || [];
+  const sup = all.filter(r => r.in_support_danger);
+  const res = all.filter(r => r.in_resistance_danger);
+  const flip = sup.filter(hasFlippedSupport).length;
+  return {
+    support: sup.length,
+    supportNew: sup.filter(r => r.is_new_danger).length,
+    intact: sup.length - flip,
+    flipped: flip,
+    resistance: res.length,
+    resistanceNew: res.filter(r => r.is_new_danger).length,
+    expansion: all.filter(r => r.in_expansion_list).length,
+    contraction: all.filter(r => r.in_contraction_list).length
+  };
+}
+/* 名单筛选（合并单视图）：market A/US，danger support/resistance，
+   volList all/expansion/contraction（量能标签筛选，仅支撑侧），
+   kind all/intact/flipped（仅 A 股支撑侧）。量能字段由 mergeVolInfo 并入。 */
+function srFilter(rows, opt) {
+  const { market, danger, volList, kind } = opt;
+  let key;
+  if (danger === 'resistance') key = 'in_resistance_danger';
+  else if (volList === 'expansion') key = 'in_expansion_list';
+  else if (volList === 'contraction') key = 'in_contraction_list';
+  else key = 'in_support_danger';
+  let out = (rows || []).filter(r => r[key]);
+  if (market === 'A' && danger === 'support') {
+    if (kind === 'intact') out = out.filter(r => !hasFlippedSupport(r));
+    if (kind === 'flipped') out = out.filter(hasFlippedSupport);
+  }
+  const distKey = danger === 'support' ? 'nearest_support_distance' : 'nearest_resistance_distance';
+  out.sort((a, b) => (a[distKey] ?? 9) - (b[distKey] ?? 9));
+  return out;
+}
+/* 把量能站的量能信息并到原版名单行上（按代码匹配）：volume_ratio 与
+   放量/缩量名单标记。调用方须先确认两站快照日一致，不一致时不并、不标。 */
+function mergeVolInfo(rows, volRows) {
+  const m = new Map((volRows || []).map(r => [r.symbol, r]));
+  return (rows || []).map(r => {
+    const v = m.get(r.symbol);
+    if (!v) return r;
+    return { ...r, volume_ratio: v.volume_ratio,
+      in_expansion_list: !!v.in_expansion_list, in_contraction_list: !!v.in_contraction_list };
+  });
+}
+function tradingDaysBetween(fromDate, toDate) {
+  let n = 0;
+  const d = new Date(fromDate + 'T00:00:00');
+  const end = new Date(toDate + 'T00:00:00');
+  while (d < end) {
+    d.setDate(d.getDate() + 1);
+    const w = d.getDay();
+    if (w !== 0 && w !== 6) n++;
+  }
+  return n;
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srCounts, srFilter, mergeVolInfo, tradingDaysBetween };
+}
+
+if (typeof document !== 'undefined') {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  const ICONS = {
+    home: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V21h13V9.5"/></svg>',
+    asset: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/></svg>',
+    trade: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V9"/><path d="M10 19V5"/><path d="M16 19v-8"/><path d="M21 19H3"/></svg>',
+    review: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h13a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5z"/><path d="M5 4v16"/><path d="M9 9h6M9 13h4"/></svg>',
+    sr: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-6 4 3 6-8"/><path d="M14 6h4v4"/></svg>'
+  };
+  const NAV = [
+    { id: 'home', label: '首页' },
+    { id: 'asset', label: '资产' },
+    { id: 'trade', label: '交易' },
+    { id: 'review', label: '复盘' },
+    { id: 'sr', label: '支压' }
+  ];
+
+  let state = emptyState();
+  let loaded = false;
+  let curView = 'home';
+  let syncTimer = null;
+
+  /* ---- 存储 ---- */
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function idbGet() {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function idbPut(value) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(value, IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  const store = createStore({
+    idbGet, idbPut,
+    lsGet: () => localStorage.getItem(LS_DATA),
+    lsSet: v => localStorage.setItem(LS_DATA, v),
+    lsBackupCorrupt: v => localStorage.setItem(LS_DATA + '-corrupt', v)
+  });
+  const limitTag = () => store.getMode() === 'ls' ? ' · 本机存储受限' : '';
+  async function persist() {
+    try { await store.persistState(state); return true; }
+    catch (e) { setStatus('本机保存失败'); return false; }
+  }
+  function prefs() { return state.modules.workbench.prefs; }
+  async function savePrefs(patch) {
+    Object.assign(prefs(), patch);
+    state.modules.workbench.updatedAt = Date.now();
+    await persist();
+    scheduleSync();
+  }
+
+  function settings() {
+    let s = {};
+    try { s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { s = {}; }
+    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token) };
+  }
+  function setStatus(msg) { $('statusLine').textContent = msg || ''; }
+  function renderSyncState() {
+    const s = settings();
+    const html = s.gistId && s.token
+      ? '<span class="dot"></span>同步已配置'
+      : '<span class="dot off"></span>未配置同步';
+    $('syncState').innerHTML = html;
+    $('syncStateSide').innerHTML = html;
+  }
+
+  /* ---- 导航与视图 ---- */
+  function buildNav() {
+    const html = NAV.map(n =>
+      '<button type="button" data-view="' + n.id + '">' + ICONS[n.id] + n.label + '</button>').join('');
+    $('bottomNav').innerHTML = html;
+    $('sideNav').innerHTML = html;
+    document.querySelectorAll('#bottomNav button, #sideNav button').forEach(b => {
+      b.addEventListener('click', () => showView(b.getAttribute('data-view')));
+    });
+  }
+  function showView(id) {
+    curView = id;
+    document.querySelectorAll('#bottomNav button, #sideNav button').forEach(b => {
+      b.classList.toggle('on', b.getAttribute('data-view') === id);
+    });
+    $('view-home').classList.toggle('hidden', id !== 'home');
+    $('view-sr').classList.toggle('hidden', id !== 'sr');
+    const ph = OLD_SITES[id];
+    $('view-placeholder').classList.toggle('hidden', !ph);
+    if (ph) {
+      $('phName').textContent = ph.name;
+      $('phOpen').href = ph.url;
+      $('pageTitle').textContent = NAV.find(n => n.id === id).label;
+    } else {
+      $('pageTitle').textContent = id === 'sr' ? '支压模型' : '工作台';
+    }
+    if (id === 'sr') ensureSrData();
+    if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
+    window.scrollTo(0, 0);
+  }
+
+  /* ---- 首页模块卡片 ---- */
+  function renderModuleGrid(srInfo) {
+    const srNum = srInfo ? srInfo.count + ' <small>只危险</small>' : '—';
+    const srDelta = srInfo
+      ? '<div class="delta gold">新增 ' + srInfo.newCount + ' 只 · A 股支撑</div>'
+      : '<div class="delta muted">数据加载中</div>';
+    $('moduleGrid').innerHTML =
+      '<button type="button" class="card modcard" data-go="asset"><div class="label">' + ICONS.asset + '资产</div><div class="num">—</div><div class="delta muted">待搬入</div></button>' +
+      '<button type="button" class="card modcard" data-go="trade"><div class="label">' + ICONS.trade + '交易</div><div class="num">—</div><div class="delta muted">待搬入</div></button>' +
+      '<button type="button" class="card modcard" data-go="review"><div class="label">' + ICONS.review + '认知复盘</div><div class="num">—</div><div class="delta muted">待搬入</div></button>' +
+      '<button type="button" class="card modcard" data-go="sr"><div class="label">' + ICONS.sr + '支压 · 今日</div><div class="num">' + srNum + '</div>' + srDelta + '</button>';
+    document.querySelectorAll('#moduleGrid .modcard').forEach(c => {
+      c.addEventListener('click', () => showView(c.getAttribute('data-go')));
+    });
+  }
+
+  /* ---- 设置与同步 ---- */
+  function openSettings() {
+    const s = settings();
+    $('sGistId').value = s.gistId;
+    $('sToken').value = s.token;
+    $('testResult').textContent = '';
+    $('settingsModal').classList.remove('hidden');
+  }
+  function closeSettings() { $('settingsModal').classList.add('hidden'); }
+  $('btnSettings').addEventListener('click', openSettings);
+  $('btnSettingsSide').addEventListener('click', openSettings);
+  $('btnCloseSettings').addEventListener('click', closeSettings);
+  $('settingsModal').addEventListener('click', e => { if (e.target === $('settingsModal')) closeSettings(); });
+  $('btnSaveSettings').addEventListener('click', () => {
+    const gistId = cleanGistId($('sGistId').value);
+    const token = cleanCredential($('sToken').value);
+    $('sGistId').value = gistId;
+    $('sToken').value = token;
+    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token }));
+    renderSyncState();
+    setStatus('设置已保存' + limitTag());
+  });
+
+  let syncing = false, syncQueued = false;
+  async function gistSync() {
+    if (!loaded) return false;
+    const s = settings();
+    if (!s.token) { setStatus('先填 GitHub Token' + limitTag()); return false; }
+    if (!s.gistId) { setStatus('未配置 Gist 同步' + limitTag()); return false; }
+    if (syncing) { syncQueued = true; return false; }
+    syncing = true;
+    setStatus('同步中…');
+    const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
+    const doFetch = (url, opts) => fetchWithRetry(fetch, url, opts);
+    const fetchRawText = async url => {
+      const r = await doFetch(url, { headers });
+      if (!r.ok) throw httpSyncError('读取', r.status);
+      return r.text();
+    };
+    try {
+      const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
+      if (!r.ok) throw httpSyncError('读取', r.status);
+      const gist = await r.json();
+      const remote = await readGistState(gist, fetchRawText);
+      if (remote) state = mergeState(state, remote);
+      const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
+      const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
+        method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!w.ok) throw httpSyncError('写入', w.status);
+      if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
+      setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
+      return true;
+    } catch (e) {
+      setStatus('同步失败：' + e.message + limitTag());
+      return false;
+    } finally {
+      syncing = false;
+      if (syncQueued) { syncQueued = false; gistSync(); }
+    }
+  }
+  function scheduleSync() {
+    const s = settings();
+    if (!s.gistId || !s.token) return;
+    clearTimeout(syncTimer); syncTimer = setTimeout(gistSync, 2500);
+  }
+  $('btnSyncNow').addEventListener('click', () => { $('btnSaveSettings').click(); gistSync(); });
+  $('btnCreateGist').addEventListener('click', async () => {
+    if (!loaded) return;
+    const token = cleanCredential($('sToken').value);
+    $('sToken').value = token;
+    if (!token) { setStatus('先填 GitHub Token'); return; }
+    if (planAutoCreate($('sGistId').value).needsConfirm &&
+        !confirm('将新建一个 Gist 并替换当前 Gist ID，本地数据会同步到新 Gist。继续？')) return;
+    const btn = $('btnCreateGist');
+    btn.disabled = true;
+    setStatus('创建 Gist 中…');
+    try {
+      const id = await createGist(fetch, token, state);
+      $('sGistId').value = id;
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token }));
+      renderSyncState();
+      if (await gistSync()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
+    } catch (e) {
+      setStatus('创建失败：' + e.message + limitTag());
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('btnTestConnection').addEventListener('click', async () => {
+    const btn = $('btnTestConnection');
+    btn.disabled = true;
+    $('testResult').textContent = '测试中…';
+    try {
+      $('testResult').textContent = await testConnection(fetch, $('sGistId').value, $('sToken').value);
+    } catch (e) {
+      $('testResult').textContent = '测试失败：' + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  /* ---- 支压模块（合并单视图） ----
+     一份危险名单（原版站数据），放量/缩量标签与 R 并入同一行（量能站数据，
+     仅当两站快照日一致才标，不一致不标、绝不拿别的日期顶替）。
+     A 股 + 美股都在；美股量能名单只含完好支撑，无标签就不标。 */
+  const srState = {
+    view: 'danger', market: 'A', danger: 'support', volList: 'all', kind: 'all',
+    search: '', allSearch: '', zoneFilter: 'all'
+  };
+  const srCache = { orig: null, vol: null }; /* 每站 { manifest, A, US, errors } */
+  const srFull = { A: null, US: null };      /* 全部支压位全量扫描，点开才下 */
+  let srLoading = null;
+  const histState = {
+    type: 'paper', year: new Date().getFullYear(), month: new Date().getMonth(),
+    date: null, data: {}, expKind: 'all', conKind: 'all'
+  };
+
+  function bust(url) { return url + (url.includes('?') ? '&' : '?') + 't=' + Date.now(); }
+  async function fetchJSON(url, label) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return await resp.json();
+      } catch (e) {
+        lastErr = e;
+        if (attempt === 0) await new Promise(r => setTimeout(r, 600));
+      }
+    }
+    throw new Error(label + '取不到（' + (lastErr ? lastErr.message : '未知错误') + '）');
+  }
+  async function loadSrSite(siteKey, force) {
+    if (srCache[siteKey] && !force) return srCache[siteKey];
+    const base = SR_SITES[siteKey].base + 'data/';
+    const manifest = await fetchJSON(bust(base + 'manifest.json'), '快照信息');
+    const ver = encodeURIComponent(manifest.generated_at || '');
+    const loadMarket = async (dangerFile, scanFile, label) => {
+      try { return await fetchJSON(base + dangerFile + '?v=' + ver, label); }
+      catch (e) { return fetchJSON(base + scanFile + '?v=' + ver, label); }
+    };
+    const [aRes, usRes] = await Promise.allSettled([
+      loadMarket('a_danger.json', 'a_scan.json', 'A 股数据'),
+      loadMarket('us_danger.json', 'us_scan.json', '美股数据')
+    ]);
+    const entry = {
+      manifest,
+      A: aRes.status === 'fulfilled' ? aRes.value : null,
+      US: usRes.status === 'fulfilled' ? usRes.value : null,
+      errors: [aRes, usRes].filter(r => r.status === 'rejected').map(r => r.reason.message)
+    };
+    srCache[siteKey] = entry;
+    return entry;
+  }
+  /* 合并后名单行：原版行 + 量能信息（快照日一致才并）。 */
+  function mergedRows(market) {
+    const orig = srCache.orig;
+    if (!orig || !orig[market]) return null;
+    const vol = srCache.vol;
+    const dateKey = market === 'A' ? 'snapshot_date_a' : 'snapshot_date_us';
+    if (vol && vol[market] && vol.manifest[dateKey] &&
+        vol.manifest[dateKey] === orig.manifest[dateKey]) {
+      return mergeVolInfo(orig[market], vol[market]);
+    }
+    return orig[market];
+  }
+  function volDatesMatch(market) {
+    const orig = srCache.orig, vol = srCache.vol;
+    if (!orig || !vol) return false;
+    const dateKey = market === 'A' ? 'snapshot_date_a' : 'snapshot_date_us';
+    return !!vol.manifest[dateKey] && vol.manifest[dateKey] === orig.manifest[dateKey];
+  }
+
+  function fmtPct(x) {
+    if (x === null || x === undefined) return '—';
+    return (x * 100).toFixed(2) + '%';
+  }
+  function fmtSignedPct(x) {
+    if (x === null || x === undefined) return '—';
+    return (x > 0 ? '+' : '') + (x * 100).toFixed(2) + '%';
+  }
+  function pctSpan(x) {
+    const cls = x === null || x === undefined ? '' : x > 0 ? 'pctUp' : x < 0 ? 'pctDown' : '';
+    return '<span class="' + cls + '">' + fmtSignedPct(x) + '</span>';
+  }
+  /* 入选价标注：只标 A 股支撑名单。入选价 = 首次进入支撑危险区那天的收盘价
+     （发布时算好存 entry_date/entry_close，离开再回来按回来那天重算）；
+     今日涨跌 today_pct 发布时算好；较入选价现算。没有入选记录就不标。 */
+  function entryMeta(r) {
+    if (!r.entry_close || r.close === null || r.close === undefined) return '';
+    const cum = r.close / r.entry_close - 1;
+    const d = (r.entry_date || '').split('-');
+    const dTxt = d.length === 3 ? Number(d[1]) + '月' + Number(d[2]) + '日' : (r.entry_date || '');
+    return '入选价 <b>' + r.entry_close.toFixed(2) + '</b>（' + dTxt + '）· 较入选价 ' + pctSpan(cum);
+  }
+  function zoneText(z) {
+    if (!z) return '';
+    const dates = (z.touches || []).map(t => t.date).join(' / ');
+    let s = z.lo.toFixed(2) + ' – ' + z.hi.toFixed(2) + ' · ' + z.n_touches + ' 次' + (dates ? ' · ' + dates : '');
+    if (z.flipped) s += '<span class="tag flip">翻转</span>';
+    if (z.flipped && z.hold_status === 'invalid') s += '<span class="tag plain">未托住</span>';
+    if (z.flipped && z.hold_status === 'unverifiable') s += '<span class="tag plain">未验证</span>';
+    if (z.crossed_edge) s += '<span class="tag plain">已穿区沿</span>';
+    if (z.weekly_same_price) s += '<span class="tag plain">日周同价</span>';
+    return '<div class="zone">' + s + '</div>';
+  }
+  function volTagsHtml(r) {
+    let tags = '';
+    if (r.is_new_danger) tags += '<span class="tag new">新增</span>';
+    if (r.in_expansion_list) tags += '<span class="tag exp">放量</span>';
+    else if (r.in_contraction_list) tags += '<span class="tag con">缩量</span>';
+    return tags;
+  }
+
+  function renderSrBanner() {
+    const el = $('srBanner');
+    const entry = srCache.orig;
+    if (!entry) {
+      el.className = 'banner stale';
+      el.innerHTML = '<b>数据未取到。</b>请点刷新数据重试。';
+      return;
+    }
+    const m = entry.manifest;
+    const today = new Date();
+    const todayStr = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+    const oldest = [m.snapshot_date_us, m.snapshot_date_a].filter(Boolean).sort()[0];
+    const age = oldest ? tradingDaysBetween(oldest, todayStr) : 999;
+    const stale = age > 2;
+    el.className = 'banner' + (stale ? ' stale' : '');
+    const val = m.validation || {};
+    const valText = val.status === 'PASS'
+      ? '<span class="ok">校验通过</span>'
+      : '<span class="bad">校验：' + esc(val.status || '未知') + '</span>';
+    const vol = srCache.vol;
+    let volLine = '';
+    if (vol) {
+      const vm = vol.manifest;
+      volLine = '<br>量能快照：A 股 ' + (vm.snapshot_date_a || '—') + ' · 美股 ' + (vm.snapshot_date_us || '—') +
+        (vm.volume_rule ? ' · 放量 R ≥ ' + (vm.volume_rule.expansion_min ?? '—') +
+          ' · 缩量 R ≤ ' + (vm.volume_rule.contraction_max ?? '—') + '（窗口 ' + (vm.volume_rule.window ?? '—') + ' 日）' : '') +
+        (!volDatesMatch('A') || !volDatesMatch('US') ? ' · <b class="bad">量能快照日与名单不一致的 market 不标量能标签</b>' : '');
+    } else {
+      volLine = '<br>量能数据未取到，不标放量/缩量标签。';
+    }
+    el.innerHTML =
+      '快照：A 股 <b>' + (m.snapshot_date_a || '—') + '</b> · 美股 <b>' + (m.snapshot_date_us || '—') + '</b> · ' + valText +
+      '<br>生成 ' + (m.generated_at || '—') + '（UTC）· 成功取数 A 股 ' + (m.a_success ?? '—') + '/' + (m.a_universe ?? '—') +
+      ' · 美股 ' + (m.us_success ?? '—') + '/' + (m.us_universe ?? '—') + volLine +
+      (entry.errors.length ? '<br><b class="bad">' + esc(entry.errors.join('；')) + '</b>' : '') +
+      (stale ? '<br><b class="bad">过期提示：快照已超过 2 个交易日未更新（最早快照日 ' + oldest + '，距今约 ' + age + ' 个交易日），旧数据不得当作新数据使用。</b>' : '');
+  }
+  function renderSrNotes() {
+    $('srNotes').innerHTML =
+      '<p>进入条件：收盘价在区内（距离 0），或离支撑区沿 ≤1%、离压力区沿 ≤3%。一只票可同时进两个细区。危险区是价格贴近区沿的位置提示，不是买卖信号。只显示当前市场。</p>' +
+      '<p>完好支撑指危险区里没有翻转区；翻转支撑指危险区里含有翻转区（同时有完好区的也归翻转支撑）。两类只数相加等于支撑危险区总数。</p>' +
+      '<p>入选价（仅 A 股支撑名单）：首次进入支撑危险区那天的收盘价，从 2026 年 12 月 14 日起记；离开名单再回来，按回来那天重新算。今日涨跌跟前一交易日比。</p>' +
+      '<p>量能：R = 当日成交量 / 前 20 日均量。放量 R ≥ 1.5，缩量 R ≤ 0.7，只对支撑危险名单过滤（K 线不足 20 根的票 R 为空，不进量能名单）。美股量能只做完好支撑。历史回测（2026-05-29 → 2026-11-26，A 股）三臂全部亏损：原版 −8.43%、放量 −2.50%、缩量 −6.44%；美股分区暂无回测结果。名单不是买入建议。</p>' +
+      '<p>图例：支撑区蓝色色带，压力区/翻转区橙色色带，第二道及更远支撑灰色虚线；K 线红涨绿跌，下方为成交量。区按冻结规格算出（摆动点前后各 5 根、区宽 ≤ 触碰时 ATR(14)、≥2 次触碰、破区只看收盘价越过区沿）。只画区，不打分、不给信号。</p>';
+  }
+
+  function srCardHtml(r) {
+    const { market, danger } = srState;
+    const zones = danger === 'support'
+      ? (r.supports || []).concat(r.flipped_supports || [])
+      : (r.resistances || []).concat(r.flipped_resistances || []);
+    const nearPct = danger === 'support' ? 0.01 : 0.03;
+    const near = zones.filter(z => z.distance <= nearPct).map(zoneText).join('');
+    const d = danger === 'support' ? r.nearest_support_distance : r.nearest_resistance_distance;
+    const cur = r.currency === 'CNY' ? '元' : '$';
+    const showEntry = market === 'A' && danger === 'support';
+    const meta = [];
+    if (showEntry && entryMeta(r)) meta.push(entryMeta(r));
+    meta.push((danger === 'support' ? '距支撑区 ' : '距压力区 ') + '<b>' + fmtPct(d) + '</b>');
+    if (r.volume_ratio !== null && r.volume_ratio !== undefined) {
+      meta.push('R <b>' + Number(r.volume_ratio).toFixed(2) + '</b>');
+    }
+    const today = showEntry && r.today_pct !== null && r.today_pct !== undefined
+      ? ' <span class="muted" style="font-size:12.5px">今日</span> ' + pctSpan(r.today_pct) : '';
+    return '<button type="button" class="srcard" data-symbol="' + esc(r.symbol) + '">' +
+      '<div class="top"><span class="name">' + esc(r.symbol) + ' ' + esc(r.name || '') + volTagsHtml(r) + '</span>' +
+      '<span class="close">' + (r.close === null || r.close === undefined ? '数据未取到' : r.close.toFixed(2) + ' ' + cur) + today + '</span></div>' +
+      '<div class="meta">' + meta.join(' · ') + '</div>' + near + '</button>';
+  }
+
+  function renderSr() {
+    document.querySelectorAll('#srViewSeg button').forEach(b =>
+      b.classList.toggle('on', b.getAttribute('data-srview') === srState.view));
+    document.querySelectorAll('#srMarketSeg button').forEach(b =>
+      b.classList.toggle('on', b.getAttribute('data-market') === srState.market));
+    document.querySelectorAll('#srDangerSeg button').forEach(b =>
+      b.classList.toggle('on', b.getAttribute('data-danger') === srState.danger));
+    document.querySelectorAll('#srVolSeg button').forEach(b =>
+      b.classList.toggle('on', b.getAttribute('data-vol') === srState.volList));
+    document.querySelectorAll('#srKindSeg button').forEach(b =>
+      b.classList.toggle('on', b.getAttribute('data-kind') === srState.kind));
+    $('srDangerControls').classList.toggle('hidden', srState.view !== 'danger');
+    $('srAllSection').classList.toggle('hidden', srState.view !== 'all');
+    $('srHistorySection').classList.toggle('hidden', srState.view !== 'history');
+    $('srVolSeg').classList.toggle('hidden', srState.danger !== 'support');
+    $('srKindSeg').classList.toggle('hidden', !(srState.market === 'A' && srState.danger === 'support'));
+    renderSrBanner();
+    renderSrNotes();
+    if (srState.view === 'all') { renderSrAll(); return; }
+    if (srState.view === 'history') { renderHistory(); return; }
+
+    const rows = mergedRows(srState.market);
+    if (!rows) {
+      $('srSummary').textContent = '';
+      $('srCards').innerHTML = '<div class="empty">数据未取到，点刷新数据重试</div>';
+      return;
+    }
+    const c = srCounts(rows);
+    const marketLabel = srState.market === 'A' ? 'A 股' : '美股';
+    $('srSummary').innerHTML = '<b>' + marketLabel + '</b> · 支撑危险 <b>' + c.support + '</b> 只（新增 ' + c.supportNew +
+      ' · 完好 ' + c.intact + ' · 翻转 ' + c.flipped + '）· 压力危险 <b>' + c.resistance +
+      '</b> 只（新增 ' + c.resistanceNew + '）· 放量 <b>' + c.expansion + '</b> 只 · 缩量 <b>' + c.contraction + '</b> 只';
+    document.querySelectorAll('#srKindSeg button').forEach(b => {
+      const k = b.getAttribute('data-kind');
+      b.textContent = k === 'all' ? '全部（' + c.support + '）'
+        : k === 'intact' ? '完好支撑（' + c.intact + '）' : '翻转支撑（' + c.flipped + '）';
+    });
+    document.querySelectorAll('#srVolSeg button').forEach(b => {
+      const k = b.getAttribute('data-vol');
+      b.textContent = k === 'all' ? '全部（' + c.support + '）'
+        : k === 'expansion' ? '放量（' + c.expansion + '）' : '缩量（' + c.contraction + '）';
+    });
+
+    let list = srFilter(rows, srState);
+    const q = srState.search.trim().toLowerCase();
+    if (q) list = list.filter(r => (r.symbol + ' ' + (r.name || '')).toLowerCase().includes(q));
+    $('srCards').innerHTML = list.length
+      ? list.map(srCardHtml).join('')
+      : '<div class="empty">暂无进入该名单的票</div>';
+    document.querySelectorAll('#srCards .srcard').forEach(el => {
+      el.addEventListener('click', () => showSrDetail(el.getAttribute('data-symbol')));
+    });
+  }
+
+  /* 全部支压位：全量扫描点开才下载（约危险名单 4 倍大），与原站一致。 */
+  async function loadSrFull(market) {
+    if (srFull[market]) return srFull[market];
+    const entry = srCache.orig;
+    if (!entry) throw new Error('快照未取到');
+    const ver = encodeURIComponent(entry.manifest.generated_at || '');
+    const file = market === 'A' ? 'a_scan.json' : 'us_scan.json';
+    const rows = await fetchJSON(SR_SITES.orig.base + 'data/' + file + '?v=' + ver,
+      market === 'A' ? 'A 股数据' : '美股数据');
+    srFull[market] = volDatesMatch(market) && srCache.vol[market]
+      ? mergeVolInfo(rows, srCache.vol[market]) : rows;
+    return srFull[market];
+  }
+  function allZonesOf(r) {
+    return (r.supports || []).concat(r.resistances || [], r.flipped_supports || [], r.flipped_resistances || []);
+  }
+  async function renderSrAll() {
+    const market = srState.market;
+    if (!srFull[market]) {
+      $('srAllCount').textContent = '正在加载全量数据……';
+      $('srAllCards').innerHTML = '<div class="empty">加载中…</div>';
+      try { await loadSrFull(market); }
+      catch (e) {
+        $('srAllCount').textContent = '全量数据取不到（' + e.message + '），请点刷新数据重试。';
+        $('srAllCards').innerHTML = '';
+        return;
+      }
+      if (srState.view !== 'all' || srState.market !== market) return;
+    }
+    const q = srState.allSearch.trim().toLowerCase();
+    const f = srState.zoneFilter;
+    let rows = srFull[market].slice();
+    if (q) rows = rows.filter(r => (r.symbol + ' ' + (r.name || '')).toLowerCase().includes(q));
+    if (f === 'valid') rows = rows.filter(r => r.has_valid_zone);
+    if (f === 'none') rows = rows.filter(r => !r.has_valid_zone);
+    if (f === 'weekly') rows = rows.filter(r => allZonesOf(r).some(z => z.weekly_same_price));
+    $('srAllCount').innerHTML = (market === 'A' ? 'A 股' : '美股') + '共 <b>' + rows.length + '</b> 只';
+    const cur = market === 'A' ? '元' : '$';
+    $('srAllCards').innerHTML = rows.length ? rows.map(r => {
+      const sup = (r.supports || []).concat(r.flipped_supports || []).map(zoneText).join('');
+      const res = (r.resistances || []).concat(r.flipped_resistances || []).map(zoneText).join('');
+      return '<button type="button" class="srcard" data-symbol="' + esc(r.symbol) + '">' +
+        '<div class="top"><span class="name">' + esc(r.symbol) + ' ' + esc(r.name || '') + volTagsHtml(r) + '</span>' +
+        '<span class="close">' + (r.close === null || r.close === undefined ? '数据未取到' : r.close.toFixed(2) + ' ' + cur) + '</span></div>' +
+        '<div class="meta">距支撑 <b>' + fmtPct(r.nearest_support_distance) + '</b> · 距压力 <b>' + fmtPct(r.nearest_resistance_distance) + '</b>' +
+        (r.volume_ratio !== null && r.volume_ratio !== undefined ? ' · R <b>' + Number(r.volume_ratio).toFixed(2) + '</b>' : '') + '</div>' +
+        (sup ? '<div class="zgroup">支撑区</div>' + sup : '') +
+        (res ? '<div class="zgroup">压力区</div>' + res : '') +
+        (!sup && !res ? '<div class="zone">无有效区</div>' : '') + '</button>';
+    }).join('') : '<div class="empty">没有符合的票</div>';
+    document.querySelectorAll('#srAllCards .srcard').forEach(el => {
+      el.addEventListener('click', () => showSrDetail(el.getAttribute('data-symbol')));
+    });
+  }
+
+  /* 历史回顾：纸面名单（原站 paper_lists，仅 A 股）与量能名单
+     （量能站 volume_lists / us_volume_lists）两份存档都在。 */
+  function histKey() { return histState.type + ':' + srState.market; }
+  async function loadHistory() {
+    const key = histKey();
+    if (histState.data[key]) return histState.data[key];
+    let url, label;
+    if (histState.type === 'paper') {
+      url = SR_SITES.orig.base + 'data/paper_lists.json'; label = '历史名单';
+    } else {
+      url = SR_SITES.vol.base + 'data/' + (srState.market === 'A' ? 'volume_lists.json' : 'us_volume_lists.json');
+      label = '量能历史名单';
+    }
+    const data = await fetchJSON(bust(url), label);
+    histState.data[key] = data;
+    const keys = Object.keys(data.dates || {}).sort();
+    if (keys.length && (!histState.date || !data.dates[histState.date])) {
+      histState.date = keys[keys.length - 1];
+      const p = histState.date.split('-').map(Number);
+      histState.year = p[0]; histState.month = p[1] - 1;
+    }
+    return data;
+  }
+  function histDateStr(y, m, d) {
+    return y + '-' + String(m + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+  }
+  async function renderHistory() {
+    document.querySelectorAll('#histTypeSeg button').forEach(b =>
+      b.classList.toggle('on', b.getAttribute('data-hist') === histState.type));
+    if (histState.type === 'paper' && srState.market === 'US') {
+      $('calHint').textContent = '纸面名单仅 A 股，美股请看量能名单。';
+      $('calGrid').innerHTML = ''; $('historyMeta').textContent = '';
+      $('historyLists').innerHTML = ''; $('historyNote').textContent = '';
+      $('calMonth').textContent = histState.year + '年' + (histState.month + 1) + '月';
+      return;
+    }
+    let data;
+    try {
+      $('calHint').textContent = histState.data[histKey()] ? '' : '正在加载历史名单……';
+      data = await loadHistory();
+      $('calHint').textContent = '';
+    } catch (e) {
+      $('calHint').textContent = '历史名单取不到：' + e.message + '，请稍后重试。';
+      return;
+    }
+    const dates = data.dates || {};
+    $('calMonth').textContent = histState.year + '年' + (histState.month + 1) + '月';
+    let html = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+      .map(w => '<div class="calwd">' + w + '</div>').join('');
+    const lead = (new Date(histState.year, histState.month, 1).getDay() + 6) % 7;
+    for (let i = 0; i < lead; i++) html += '<div class="calday empty"></div>';
+    const dim = new Date(histState.year, histState.month + 1, 0).getDate();
+    for (let d = 1; d <= dim; d++) {
+      const ds = histDateStr(histState.year, histState.month, d);
+      const has = !!dates[ds];
+      const cls = 'calday' + (has ? ' has' : ' dim') + (ds === histState.date ? ' sel' : '');
+      html += has
+        ? '<button type="button" class="' + cls + '" data-date="' + ds + '">' + d + '</button>'
+        : '<div class="' + cls + '">' + d + '</div>';
+    }
+    $('calGrid').innerHTML = html;
+    document.querySelectorAll('#calGrid button.calday').forEach(btn => {
+      btn.addEventListener('click', () => { histState.date = btn.getAttribute('data-date'); renderHistory(); });
+    });
+    renderHistoryLists(data);
+  }
+  function histRowsHtml(items, ccy) {
+    return items.length ? '<div class="card listcard">' + items.map(r =>
+      '<div class="row"><span><b>' + esc(r.symbol) + '</b> ' + esc(r.name || '') +
+      (r.flipped === true ? '<span class="tag flip">翻转</span>' : '') + '</span>' +
+      '<span class="r">' + (r.close === null || r.close === undefined ? '数据未取到' : r.close.toFixed(2) + ' ' + ccy) +
+      '<br><span class="sub">距支撑 ' + fmtPct(r.nearest_support_distance) + '</span></span></div>').join('') + '</div>'
+      : '<div class="empty">这天该名单为空</div>';
+  }
+  function renderHistoryLists(data) {
+    const entry = histState.date ? (data.dates || {})[histState.date] : null;
+    if (!entry) {
+      $('historyMeta').textContent = '这天没有名单。';
+      $('historyLists').innerHTML = '';
+      $('historyNote').textContent = data.excluded_note || data.note || '';
+      return;
+    }
+    const p = histState.date.split('-').map(Number);
+    const dateTxt = p[0] + '年' + p[1] + '月' + p[2] + '日';
+    if (histState.type === 'paper') {
+      $('historyMeta').innerHTML = '<b>' + dateTxt + '</b>名单（快照 ' + (entry.snapshot_date_a || '—') +
+        '，校验 ' + esc(entry.validation_status || '—') + '）· 完好臂 <b>' + entry.intact.length +
+        '</b> 只 · 翻转臂 <b>' + entry.flipped.length + '</b> 只';
+      $('historyLists').innerHTML =
+        '<div class="sectitle">完好臂（' + entry.intact.length + ' 只）</div>' + histRowsHtml(entry.intact, '元') +
+        '<div class="sectitle" style="margin-top:16px">翻转臂（' + entry.flipped.length + ' 只）</div>' + histRowsHtml(entry.flipped, '元');
+    } else {
+      const ccy = srState.market === 'A' ? '元' : '$';
+      const exp = entry.expansion || [], con = entry.contraction || [];
+      const filterKind = (items, kind) => kind === 'all' ? items
+        : items.filter(r => kind === 'flipped' ? r.flipped === true : r.flipped !== true);
+      const kindSeg = (which, kind, items) =>
+        '<div class="seg histkind" data-which="' + which + '">' +
+        [['all', '全部（' + items.length + '）'],
+         ['intact', '完好支撑（' + items.filter(r => r.flipped !== true).length + '）'],
+         ['flipped', '翻转支撑（' + items.filter(r => r.flipped === true).length + '）']]
+          .map(([k, label]) => '<button type="button" data-kind="' + k + '"' +
+            (k === kind ? ' class="on"' : '') + '>' + label + '</button>').join('') + '</div>';
+      $('historyMeta').innerHTML = '<b>' + dateTxt + '</b>量能名单（' + (srState.market === 'A' ? 'A 股' : '美股') +
+        '）· 放量 <b>' + exp.length + '</b> 只 · 缩量 <b>' + con.length + '</b> 只';
+      $('historyLists').innerHTML =
+        '<div class="sectitle">放量名单（' + exp.length + ' 只）</div>' +
+        (srState.market === 'A' ? kindSeg('exp', histState.expKind, exp) : '') +
+        histRowsHtml(filterKind(exp, histState.expKind), ccy) +
+        '<div class="sectitle" style="margin-top:16px">缩量名单（' + con.length + ' 只）</div>' +
+        (srState.market === 'A' ? kindSeg('con', histState.conKind, con) : '') +
+        histRowsHtml(filterKind(con, histState.conKind), ccy);
+      document.querySelectorAll('.histkind button').forEach(b => {
+        b.addEventListener('click', () => {
+          const which = b.parentElement.getAttribute('data-which');
+          if (which === 'exp') histState.expKind = b.getAttribute('data-kind');
+          else histState.conKind = b.getAttribute('data-kind');
+          renderHistory();
+        });
+      });
+    }
+    $('historyNote').textContent = data.excluded_note || data.note || '';
+  }
+
+  async function ensureSrData(force) {
+    if (srLoading && !force) return srLoading;
+    if (force) { srFull.A = null; srFull.US = null; histState.data = {}; }
+    srLoading = (async () => {
+      const [origRes, volRes] = await Promise.allSettled([loadSrSite('orig', force), loadSrSite('vol', force)]);
+      if (origRes.status === 'rejected') srCache.orig = null;
+      if (volRes.status === 'rejected') srCache.vol = null;
+      renderSr();
+      renderHomeSr();
+    })();
+    try { await srLoading; } finally { srLoading = null; }
+  }
+
+  /* 首页支压前 3 只：A 股支撑危险，按距支撑区由近到远，带量能标签。 */
+  function renderHomeSr() {
+    const rows = mergedRows('A');
+    if (!rows) {
+      renderModuleGrid(null);
+      $('homeSrList').innerHTML = '<div class="empty">支压数据未取到</div>';
+      $('homeSrMore').textContent = '';
+      $('homeSrNote').textContent = '';
+      return;
+    }
+    const c = srCounts(rows);
+    renderModuleGrid({ count: c.support, newCount: c.supportNew });
+    const top = srFilter(rows, { market: 'A', danger: 'support', volList: 'all', kind: 'all' }).slice(0, 3);
+    $('homeSrList').innerHTML = top.length ? top.map(r => {
+      const today = r.today_pct === null || r.today_pct === undefined ? '' : pctSpan(r.today_pct);
+      return '<button type="button" class="row" data-symbol="' + esc(r.symbol) + '"><span><b>' +
+        esc(r.symbol) + ' ' + esc(r.name || '') + '</b>' + volTagsHtml(r) + '</span>' +
+        '<span class="r">' + today + '<br><span class="sub">距支撑 ' + fmtPct(r.nearest_support_distance) + '</span></span></button>';
+    }).join('') : '<div class="empty">暂无支撑危险的票</div>';
+    document.querySelectorAll('#homeSrList .row').forEach(el => {
+      el.addEventListener('click', () => {
+        srState.market = 'A'; srState.view = 'danger'; srState.danger = 'support';
+        showView('sr'); showSrDetail(el.getAttribute('data-symbol'));
+      });
+    });
+    $('homeSrMore').textContent = c.support + ' 只 ›';
+    $('homeSrNote').textContent = '快照 ' + (srCache.orig.manifest.snapshot_date_a || '—') + ' · A 股支撑危险';
+  }
+  $('homeSrMore').addEventListener('click', () => showView('sr'));
+
+  /* ---- 支压详情（K 线 + 全部区） ---- */
+  function drawChart(canvas, kl, rec) {
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    const padL = 56, padR = 10, padT = 14, padB = 22;
+    const volH = 70, priceH = H - volH - padT - padB;
+    const n = kl.date.length;
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < n; i++) { lo = Math.min(lo, kl.low[i]); hi = Math.max(hi, kl.high[i]); }
+    allZonesOf(rec).forEach(z => { lo = Math.min(lo, z.lo); hi = Math.max(hi, z.hi); });
+    const span = (hi - lo) || 1;
+    lo -= span * 0.04; hi += span * 0.04;
+    const px = i => padL + (i / Math.max(n - 1, 1)) * (W - padL - padR);
+    const py = v => padT + ((hi - v) / (hi - lo)) * priceH;
+    const cw = Math.max(1, (W - padL - padR) / n * 0.7);
+    function band(z, color, fill, dashed, label) {
+      ctx.fillStyle = fill;
+      ctx.fillRect(padL, py(z.hi), W - padL - padR, py(z.lo) - py(z.hi));
+      ctx.strokeStyle = color; ctx.lineWidth = 1.4;
+      ctx.setLineDash(dashed ? [5, 4] : []);
+      ctx.beginPath(); ctx.moveTo(padL, py(z.hi)); ctx.lineTo(W - padR, py(z.hi)); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(padL, py(z.lo)); ctx.lineTo(W - padR, py(z.lo)); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = color; ctx.font = '12px sans-serif'; ctx.textAlign = 'left';
+      ctx.fillText(label, padL + 4, Math.max(py(z.hi) - 4, 12));
+    }
+    (rec.supports || []).forEach((z, i) => {
+      if (i === 0) band(z, '#2563eb', 'rgba(37,99,235,0.12)', false,
+        '支撑 ' + z.lo.toFixed(2) + '–' + z.hi.toFixed(2) + ' · ' + z.n_touches + '次 · ' + z.first_touch + '～' + z.last_touch);
+      else band(z, '#6b7280', 'rgba(107,114,128,0.08)', true,
+        '支撑 ' + z.lo.toFixed(2) + '–' + z.hi.toFixed(2) + ' · ' + z.n_touches + '次');
+    });
+    (rec.flipped_supports || []).forEach(z => {
+      if (z.hold_status === 'invalid' || z.hold_status === 'unverifiable') {
+        band(z, '#6b7280', 'rgba(107,114,128,0.08)', true,
+          '翻转区（未托住） ' + z.lo.toFixed(2) + '–' + z.hi.toFixed(2) + ' · ' + z.n_touches + '次');
+      } else {
+        band(z, '#d97706', 'rgba(217,119,6,0.10)', false,
+          '翻转支撑 ' + z.lo.toFixed(2) + '–' + z.hi.toFixed(2) + ' · ' + z.n_touches + '次');
+      }
+    });
+    (rec.resistances || []).concat(rec.flipped_resistances || []).forEach(z =>
+      band(z, '#d97706', 'rgba(217,119,6,0.12)', false,
+        (z.flipped ? '翻转压力 ' : '压力 ') + z.lo.toFixed(2) + '–' + z.hi.toFixed(2) + ' · ' + z.n_touches + '次 · ' + z.first_touch + '～' + z.last_touch));
+    for (let i = 0; i < n; i++) {
+      const up = kl.close[i] >= kl.open[i];
+      const c = up ? '#e05252' : '#2ca06a';
+      ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(px(i), py(kl.high[i])); ctx.lineTo(px(i), py(kl.low[i])); ctx.stroke();
+      const y1 = py(Math.max(kl.open[i], kl.close[i])), y2 = py(Math.min(kl.open[i], kl.close[i]));
+      ctx.fillRect(px(i) - cw / 2, y1, cw, Math.max(1, y2 - y1));
+    }
+    for (let k = 0; k <= 4; k++) {
+      const v = lo + ((hi - lo) * k) / 4;
+      ctx.fillStyle = '#4b5563'; ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+      ctx.fillText(v.toFixed(2), 4, py(v) + 4);
+      ctx.strokeStyle = '#e5e7eb'; ctx.beginPath(); ctx.moveTo(padL, py(v)); ctx.lineTo(W - padR, py(v)); ctx.stroke();
+    }
+    const vTop = padT + priceH + 8, vBot = H - padB;
+    let vmax = 0; for (let i = 0; i < n; i++) vmax = Math.max(vmax, kl.volume[i] || 0);
+    for (let i = 0; i < n; i++) {
+      const up = kl.close[i] >= kl.open[i];
+      ctx.fillStyle = up ? '#e05252' : '#2ca06a';
+      const h = vmax ? ((kl.volume[i] || 0) / vmax) * (vBot - vTop) : 0;
+      ctx.fillRect(px(i) - cw / 2, vBot - h, cw, h);
+    }
+    ctx.fillStyle = '#4b5563'; ctx.fillText('成交量', 4, vTop + 10);
+    ctx.fillStyle = '#4b5563'; ctx.textAlign = 'center';
+    const step = Math.max(1, Math.floor(n / 6));
+    for (let i = 0; i < n; i += step) ctx.fillText(kl.date[i].slice(0, 7), px(i), H - 6);
+  }
+
+  async function showSrDetail(symbol) {
+    const mkt = srState.market;
+    const rows = mergedRows(mkt) || [];
+    const rec = rows.find(r => r.symbol === symbol) ||
+      (srFull[mkt] || []).find(r => r.symbol === symbol);
+    if (!rec) return;
+    $('detailTitle').textContent = rec.symbol + ' ' + (rec.name || '') + '（' + (mkt === 'A' ? 'A 股' : '美股') + '）';
+    const snap = srCache.orig
+      ? (mkt === 'A' ? srCache.orig.manifest.snapshot_date_a : srCache.orig.manifest.snapshot_date_us) : null;
+    $('detailMeta').innerHTML = '收盘价 ' + (rec.close === null || rec.close === undefined ? '数据未取到' : rec.close.toFixed(2)) +
+      ' · 快照日 ' + (snap || '—') +
+      (mkt === 'A' && entryMeta(rec) ? ' · ' + entryMeta(rec) + ' · 今日 ' + pctSpan(rec.today_pct) : '') +
+      '<br>距支撑区 <b>' + fmtPct(rec.nearest_support_distance) + '</b> · 距压力区 <b>' + fmtPct(rec.nearest_resistance_distance) + '</b>' +
+      (rec.volume_ratio !== null && rec.volume_ratio !== undefined
+        ? ' · R <b>' + Number(rec.volume_ratio).toFixed(2) + '</b>' : '') +
+      (rec.in_expansion_list ? '<span class="tag exp">放量</span>' :
+        rec.in_contraction_list ? '<span class="tag con">缩量</span>' : '');
+    const groups = [
+      ['支撑区', rec.supports], ['翻转支撑区', rec.flipped_supports],
+      ['压力区', rec.resistances], ['翻转压力区', rec.flipped_resistances]
+    ];
+    $('detailZones').innerHTML = groups
+      .filter(g => g[1] && g[1].length)
+      .map(g => '<div class="zgroup">' + g[0] + '</div>' + g[1].map(zoneText).join('')).join('')
+      || '<div class="zone">无有效区</div>';
+    $('detailModal').classList.remove('hidden');
+    const canvas = $('detailChart');
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    let kl = null, lastErr = null;
+    for (let attempt = 0; attempt < 2 && !kl; attempt++) {
+      try {
+        const url = bust(SR_SITES.orig.base + 'data/kline/' + mkt.toLowerCase() + '/' + symbol + '.json');
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        kl = await resp.json();
+      } catch (e) {
+        lastErr = e;
+        if (attempt === 0) await new Promise(r => setTimeout(r, 600));
+      }
+    }
+    if (!kl) {
+      $('detailMeta').innerHTML += '<br>K 线数据未取到：' + esc(lastErr ? lastErr.message : '未知错误');
+      return;
+    }
+    try { drawChart(canvas, kl, rec); }
+    catch (e) { $('detailMeta').innerHTML += '<br>画图失败：' + esc(e.message); }
+  }
+  $('btnCloseDetail').addEventListener('click', () => $('detailModal').classList.add('hidden'));
+  $('detailModal').addEventListener('click', e => { if (e.target === $('detailModal')) $('detailModal').classList.add('hidden'); });
+
+  /* ---- 支压控件 ---- */
+  document.querySelectorAll('#srViewSeg button').forEach(b => b.addEventListener('click', () => {
+    srState.view = b.getAttribute('data-srview');
+    renderSr();
+  }));
+  document.querySelectorAll('#srMarketSeg button').forEach(b => b.addEventListener('click', () => {
+    srState.market = b.getAttribute('data-market');
+    savePrefs({ srMarket: srState.market });
+    renderSr();
+  }));
+  document.querySelectorAll('#srDangerSeg button').forEach(b => b.addEventListener('click', () => {
+    srState.danger = b.getAttribute('data-danger');
+    renderSr();
+  }));
+  document.querySelectorAll('#srVolSeg button').forEach(b => b.addEventListener('click', () => {
+    srState.volList = b.getAttribute('data-vol');
+    renderSr();
+  }));
+  document.querySelectorAll('#srKindSeg button').forEach(b => b.addEventListener('click', () => {
+    srState.kind = b.getAttribute('data-kind');
+    renderSr();
+  }));
+  document.querySelectorAll('#histTypeSeg button').forEach(b => b.addEventListener('click', () => {
+    histState.type = b.getAttribute('data-hist');
+    histState.date = null;
+    renderHistory();
+  }));
+  $('calPrev').addEventListener('click', () => {
+    histState.month--; if (histState.month < 0) { histState.month = 11; histState.year--; }
+    renderHistory();
+  });
+  $('calNext').addEventListener('click', () => {
+    histState.month++; if (histState.month > 11) { histState.month = 0; histState.year++; }
+    renderHistory();
+  });
+  $('srSearch').addEventListener('input', e => { srState.search = e.target.value; renderSr(); });
+  $('srAllSearch').addEventListener('input', e => { srState.allSearch = e.target.value; renderSrAll(); });
+  $('srZoneFilter').addEventListener('change', e => { srState.zoneFilter = e.target.value; renderSrAll(); });
+  $('srRefresh').addEventListener('click', async () => {
+    $('srRefresh').disabled = true;
+    try { await ensureSrData(true); } finally { $('srRefresh').disabled = false; }
+  });
+
+  /* ---- 启动 ---- */
+  buildNav();
+  renderModuleGrid(null);
+  renderSyncState();
+  const startView = (location.hash || '').slice(1);
+  showView(NAV.some(n => n.id === startView) ? startView : 'home');
+  setStatus('加载中…');
+  ensureSrData();
+  store.loadState().then(r => {
+    state = r.state;
+    loaded = true;
+    const p = prefs();
+    if (p.srMarket === 'A' || p.srMarket === 'US') srState.market = p.srMarket;
+    setStatus(store.getMode() === 'ls' ? '本机存储受限' : '');
+  }).catch(() => {
+    setStatus('加载失败');
+  });
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
