@@ -447,7 +447,17 @@ if (typeof document !== 'undefined') {
     try { s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { s = {}; }
     return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token) };
   }
-  function setStatus(msg) { $('statusLine').textContent = msg || ''; }
+  /* 状态同时写顶栏和设置弹窗内的状态行：弹窗打开时顶栏被盖住，
+     同步进度/结果/失败原因必须在弹窗里看得见，不能点了像没反应。 */
+  function setStatus(msg) {
+    $('statusLine').textContent = msg || '';
+    const el = $('syncResult');
+    if (el) el.textContent = msg || '';
+  }
+  function errText(e) {
+    if (e && e.name === 'TimeoutError') return '连不上 GitHub，请求超时，检查网络或代理后重试';
+    return (e && e.message) || String(e || '未知错误');
+  }
   function renderSyncState() {
     const s = settings();
     const html = s.gistId && s.token
@@ -613,6 +623,7 @@ if (typeof document !== 'undefined') {
     $('sGistId').value = s.gistId;
     $('sToken').value = s.token;
     $('testResult').textContent = '';
+    $('syncResult').textContent = '';
     $('settingsModal').classList.remove('hidden');
   }
   function closeSettings() { $('settingsModal').classList.add('hidden'); }
@@ -620,27 +631,34 @@ if (typeof document !== 'undefined') {
   $('btnSettingsSide').addEventListener('click', openSettings);
   $('btnCloseSettings').addEventListener('click', closeSettings);
   $('settingsModal').addEventListener('click', e => { if (e.target === $('settingsModal')) closeSettings(); });
-  $('btnSaveSettings').addEventListener('click', () => {
+  /* 保存输入框当前值（清洗后回填）。立即同步/自动创建先调用它，
+     不要求用户先点保存设置，避免用旧值或空值静默失败。 */
+  function saveSettingsFromInputs() {
     const gistId = cleanGistId($('sGistId').value);
     const token = cleanCredential($('sToken').value);
     $('sGistId').value = gistId;
     $('sToken').value = token;
     localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token }));
     renderSyncState();
+    return { gistId, token };
+  }
+  $('btnSaveSettings').addEventListener('click', () => {
+    saveSettingsFromInputs();
     setStatus('设置已保存' + limitTag());
   });
 
   let syncing = false, syncQueued = false;
   async function gistSync() {
-    if (!loaded) return false;
+    if (!loaded) { setStatus('数据加载中，稍后再同步'); return false; }
     const s = settings();
     if (!s.token) { setStatus('先填 GitHub Token' + limitTag()); return false; }
     if (!s.gistId) { setStatus('未配置 Gist 同步' + limitTag()); return false; }
-    if (syncing) { syncQueued = true; return false; }
+    if (syncing) { syncQueued = true; setStatus('同步中…'); return false; }
     syncing = true;
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
-    const doFetch = (url, opts) => fetchWithRetry(fetch, url, opts);
+    /* 每请求 30 秒超时：网络挂住时给出可见失败，不无限转圈像没反应。 */
+    const doFetch = (url, opts) => fetchWithRetry((u, o) => fetchWithTimeout(fetch, u, o, 30000), url, opts);
     const fetchRawText = async url => {
       const r = await doFetch(url, { headers });
       if (!r.ok) throw httpSyncError('读取', r.status);
@@ -660,12 +678,14 @@ if (typeof document !== 'undefined') {
       });
       if (!w.ok) throw httpSyncError('写入', w.status);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
-      renderHome();
-      if (MODULES[curView] && mounted[curView]) mountModule(curView);
+      try {
+        renderHome();
+        if (MODULES[curView] && mounted[curView]) mountModule(curView);
+      } catch (e) { /* 渲染异常不把已成功的同步报成失败 */ }
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
       return true;
     } catch (e) {
-      setStatus('同步失败：' + e.message + limitTag());
+      setStatus('同步失败：' + errText(e) + limitTag());
       return false;
     } finally {
       syncing = false;
@@ -677,11 +697,21 @@ if (typeof document !== 'undefined') {
     if (!s.gistId || !s.token) return;
     clearTimeout(syncTimer); syncTimer = setTimeout(gistSync, 2500);
   }
-  $('btnSyncNow').addEventListener('click', () => { $('btnSaveSettings').click(); gistSync(); });
+  $('btnSyncNow').addEventListener('click', async () => {
+    const btn = $('btnSyncNow');
+    btn.disabled = true;
+    try {
+      saveSettingsFromInputs();
+      await gistSync();
+    } catch (e) {
+      setStatus('同步失败：' + errText(e) + limitTag());
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $('btnCreateGist').addEventListener('click', async () => {
-    if (!loaded) return;
-    const token = cleanCredential($('sToken').value);
-    $('sToken').value = token;
+    if (!loaded) { setStatus('数据加载中，稍后再创建'); return; }
+    const { token } = saveSettingsFromInputs();
     if (!token) { setStatus('先填 GitHub Token'); return; }
     if (planAutoCreate($('sGistId').value).needsConfirm &&
         !confirm('将新建一个 Gist 并替换当前 Gist ID，本地数据会同步到新 Gist。继续？')) return;
@@ -689,13 +719,13 @@ if (typeof document !== 'undefined') {
     btn.disabled = true;
     setStatus('创建 Gist 中…');
     try {
-      const id = await createGist(fetch, token, state);
+      const id = await createGist((u, o) => fetchWithTimeout(fetch, u, o, 30000), token, state);
       $('sGistId').value = id;
       localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token }));
       renderSyncState();
       if (await gistSync()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {
-      setStatus('创建失败：' + e.message + limitTag());
+      setStatus('创建失败：' + errText(e) + limitTag());
     } finally {
       btn.disabled = false;
     }
@@ -707,7 +737,7 @@ if (typeof document !== 'undefined') {
     try {
       $('testResult').textContent = await testConnection(fetch, $('sGistId').value, $('sToken').value);
     } catch (e) {
-      $('testResult').textContent = '测试失败：' + e.message;
+      $('testResult').textContent = '测试失败：' + errText(e);
     } finally {
       btn.disabled = false;
     }
