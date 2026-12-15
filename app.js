@@ -531,10 +531,13 @@ if (typeof document !== 'undefined') {
       navigate: id => showView(id)
     };
   }
-  function mountModule(name, quick) {
+  function mountModule(name, quick, force) {
     const mod = MODULES[name];
     const box = $('mod-' + name);
     if (!mod || !box) return;
+    /* 已挂载模块不重复挂载：重复挂载会重置模块内页签/滚动，
+       并再次触发模块内自动刷新与同步。数据被同步/导入改动时才 force。 */
+    if (mounted[name] && !quick && !force) return;
     if (quick && mod.openQuick) mod.openQuick(box, moduleCtx(name));
     else mod.mount(box, moduleCtx(name));
     mounted[name] = true;
@@ -592,7 +595,7 @@ if (typeof document !== 'undefined') {
       const name = tryImportLegacy(obj);
       if (!name) { setStatus('无法识别这个数据文件'); return; }
       await persist(); scheduleSync(); renderHome();
-      if (mounted[name]) mountModule(name);
+      if (mounted[name]) mountModule(name, false, true);
       setStatus('旧数据已导入：' + NAV.find(n => n.id === name).label);
     } catch (err) { setStatus('导入失败：' + err.message); }
   });
@@ -664,6 +667,7 @@ if (typeof document !== 'undefined') {
       if (!r.ok) throw httpSyncError('读取', r.status);
       return r.text();
     };
+    const curBefore = MODULES[curView] ? JSON.stringify(state.modules[curView] || null) : null;
     try {
       const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
       if (!r.ok) throw httpSyncError('读取', r.status);
@@ -680,7 +684,12 @@ if (typeof document !== 'undefined') {
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
       try {
         renderHome();
-        if (MODULES[curView] && mounted[curView]) mountModule(curView);
+        /* 同步成功不等于数据变化：本地保存触发的同步合并结果与本地一致，
+           无变化时绝不重挂载当前模块（会重置页签/滚动，如资产投资页跳回今日）。 */
+        if (MODULES[curView] && mounted[curView] &&
+            JSON.stringify(state.modules[curView] || null) !== curBefore) {
+          mountModule(curView, false, true);
+        }
       } catch (e) { /* 渲染异常不把已成功的同步报成失败 */ }
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
       return true;

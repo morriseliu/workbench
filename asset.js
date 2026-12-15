@@ -3284,6 +3284,7 @@ function gfSelfCheck(){
 
 function renderAll(){
   if(!rootEl) return;
+  const keepY=(typeof window!=='undefined'&&rootEl.isConnected&&!rootEl.closest('.hidden'))?window.scrollY:0;
   const inv=investValue(), debt=debtValue();
   const mix=assetTotals();
   const assets=mix.assets;
@@ -3356,6 +3357,7 @@ function renderAll(){
   renderBook();
   renderSpendCal();
   renderGateFunding();
+  if(keepY&&typeof window!=='undefined'&&Math.abs(window.scrollY-keepY)>1) window.scrollTo(0,keepY);
 }
 
 function renderAccounts(){
@@ -4202,6 +4204,7 @@ const MAIN_TABS=['home','invest','ledger','mile','calendar','mine'];
 const MINE_SUBS=['accounts','debt','record','settings'];
 let mineSub='accounts';
 let investSub='hold';
+let curTab='home';
 function setInvestSub(name){
   investSub=name==='perp'?'perp':'hold';
   const hold=byId('investHold');
@@ -4225,6 +4228,8 @@ function fabAction(){
 
 function switchTab(name){
   if(MINE_SUBS.indexOf(name)>=0){ mineSub=name; name='mine'; }
+  if(MAIN_TABS.indexOf(name)<0) name='home';
+  curTab=name;
   qsa('#tabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.t===name));
   MAIN_TABS.forEach(n=>{ const el=byId('p-'+n); if(el) el.style.display=n===name?'block':'none'; });
   MINE_SUBS.forEach(n=>{ const el=byId('p-'+n); if(el) el.style.display=(name==='mine'&&n===mineSub)?'block':'none'; });
@@ -4392,6 +4397,10 @@ function qReset(){
   qRenderAmt();
 }
 function mount(container,ctx){
+  const wasMounted=!!(container&&container.querySelector&&container.querySelector('#tabs .tab'));
+  const visible=!!(container&&container.isConnected&&!container.closest('.hidden'));
+  const keepY=(wasMounted&&visible&&typeof window!=='undefined')?window.scrollY:0;
+  const keepTab=curTab, keepMine=mineSub, keepInvest=investSub;
   rootEl=container; ctxRef=ctx||{};
   var data=(ctxRef&&typeof ctxRef.getData==='function')?ctxRef.getData():null;
   S=normalizeData(data||emptyData());
@@ -4417,6 +4426,15 @@ function mount(container,ctx){
   if(note) note.addEventListener('keydown',function(ev){ if(ev.key==='Enter') ev.target.blur(); });
   var ld=byId('ledDate'); if(ld) ld.value=today();
   renderAll(); renderAutoU();
+  /* 后台同步/导入触发的重挂载不得把用户踢回今日页：
+     恢复重挂载前的页签、子页签与滚动位置（模板默认今日页）。 */
+  mineSub=keepMine; investSub=keepInvest;
+  switchTab(keepTab);
+  setInvestSub(keepInvest);
+  if(keepY&&typeof window!=='undefined'){
+    window.scrollTo(0,keepY);
+    if(typeof requestAnimationFrame==='function') requestAnimationFrame(function(){ window.scrollTo(0,keepY); });
+  }
   if(!mountedOnce){
     mountedOnce=true;
     document.addEventListener('visibilitychange',function(){
@@ -4444,7 +4462,7 @@ if(typeof window!=='undefined'){
   window.WBAssetAct={bindFx:bindFx,calNav:calNav,clearAll:clearAll,closeM:closeM,closeQuickUI:closeQuickUI,delAcc:delAcc,delDca:delDca,delDebt:delDebt,delPos:delPos,delTrade:delTrade,delTransfer:delTransfer,editAcc:editAcc,editDebt:editDebt,editPos:editPos,exportAll:exportAll,fabAction:fabAction,fxSetFlowAcc:fxSetFlowAcc,gfDeleteClose:gfDeleteClose,gfDeleteFee:gfDeleteFee,gfDeleteLeg:gfDeleteLeg,gfOpenChange:gfOpenChange,gfOpenClose:gfOpenClose,gfOpenFee:gfOpenFee,gfOpenLeg:gfOpenLeg,gfPaintBreak:gfPaintBreak,gfPick:gfPick,gfPreview:gfPreview,gfRefresh:gfRefresh,gfSaveModal:gfSaveModal,gfSearch:gfSearch,gfSetActual:gfSetActual,gfSetMark:gfSetMark,gfToggleMore:gfToggleMore,gfToggleRow:gfToggleRow,importAll:importAll,onManualCur:onManualCur,onManualType:onManualType,onSymbolInput:onSymbolInput,onTradeDateChange:onTradeDateChange,onXferAcc:onXferAcc,openAccModal:openAccModal,openDcaModal:openDcaModal,openDebtModal:openDebtModal,openPosModal:openPosModal,openPrice:openPrice,openQuickUI:openQuickUI,openTrade:openTrade,openTransfer:openTransfer,pickSym:pickSym,qReset:qReset,qSetType:qSetType,qUndo:qUndo,refreshQuotes:refreshQuotes,renderInvest:renderInvest,runDca:runDca,saveAcc:saveAcc,saveDca:saveDca,saveDebt:saveDebt,saveLedger:saveLedger,savePos:savePos,savePrice:savePrice,saveTrade:saveTrade,saveTransfer:saveTransfer,selDay:selDay,setBookFilter:setBookFilter,setCutoff:setCutoff,setGfView:setGfView,setGoalAmount:setGoalAmount,setGoalAuto:setGoalAuto,setGoalCustom:setGoalCustom,setInvestSub:setInvestSub,setPosView:setPosView,setQuickAcc:setQuickAcc,spendNav:spendNav,spendPick:spendPick,switchTab:switchTab,symSearch:symSearch,syncAccForm:syncAccForm,syncFx:syncFx,syncXferFx:syncXferFx,toggleBookExpand:toggleBookExpand,toggleHistGroup:toggleHistGroup,toggleManual:toggleManual,tradePreview:tradePreview,setXferInTouched:function(v){xferInTouched=v;},setNameAuto:function(v){nameAuto=v;}};
 }
 if(typeof module!=='undefined'&&module.exports){
-  module.exports={mount:mount,summary:summary,importLegacy:importLegacy,emptyData:emptyData,openQuick:openQuick,
+  module.exports={mount:mount,summary:summary,importLegacy:importLegacy,emptyData:emptyData,openQuick:openQuick,_uiState:function(){ return {tab:curTab,mineSub:mineSub,investSub:investSub}; },
     _pure:{normalizeData:normalizeData,Quick:Quick,
       withData:function(data,fn){ var prev=S; try{ S=normalizeData(data); normalizeInPlace(); return fn({assetTotals:assetTotals,calcPos:calcPos,convertAmt:convertAmt,toCNY:toCNY,effDateOf:effDateOf,confirmDateOf:confirmDateOf,pendingInfo:pendingInfo,currencyForCode:currencyForCode,classifyLocal:classifyLocal,runDca:runDca,transferCore:transferCore,delTransfer:delTransfer,getData:function(){ return S; }}); }finally{ S=prev; } }}};
 }
