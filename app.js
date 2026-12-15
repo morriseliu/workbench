@@ -289,6 +289,13 @@ function srCounts(rows) {
     contraction: all.filter(r => r.in_contraction_list).length
   };
 }
+/* 支撑类型行计数：随当前量能筛选变化（选缩量后，全部/完好/翻转
+   显示缩量名单内的只数），避免计数与实际显示对不上。 */
+function srKindCounts(rows, volList) {
+  const base = srFilter(rows, { market: 'A', danger: 'support', volList, kind: 'all' });
+  const flip = base.filter(hasFlippedSupport).length;
+  return { all: base.length, intact: base.length - flip, flipped: flip };
+}
 /* 名单筛选（合并单视图）：market A/US，danger support/resistance，
    volList all/expansion/contraction（量能标签筛选，仅支撑侧），
    kind all/intact/flipped（仅 A 股支撑侧）。量能字段由 mergeVolInfo 并入。 */
@@ -332,7 +339,7 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srCounts, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srCounts, srKindCounts, srFilter, mergeVolInfo, tradingDaysBetween };
 }
 
 if (typeof document !== 'undefined') {
@@ -887,24 +894,26 @@ if (typeof document !== 'undefined') {
       return;
     }
     const c = srCounts(rows);
+    let list = srFilter(rows, srState);
+    const q = srState.search.trim().toLowerCase();
+    if (q) list = list.filter(r => (r.symbol + ' ' + (r.name || '')).toLowerCase().includes(q));
     const marketLabel = srState.market === 'A' ? 'A 股' : '美股';
     $('srSummary').innerHTML = '<b>' + marketLabel + '</b> · 支撑危险 <b>' + c.support + '</b> 只（新增 ' + c.supportNew +
       ' · 完好 ' + c.intact + ' · 翻转 ' + c.flipped + '）· 压力危险 <b>' + c.resistance +
-      '</b> 只（新增 ' + c.resistanceNew + '）· 放量 <b>' + c.expansion + '</b> 只 · 缩量 <b>' + c.contraction + '</b> 只';
+      '</b> 只（新增 ' + c.resistanceNew + '）· 放量 <b>' + c.expansion + '</b> 只 · 缩量 <b>' + c.contraction +
+      '</b> 只 · 当前显示 <b>' + list.length + '</b> 只';
+    /* 支撑类型计数随量能筛选走；量能计数保持总量口径 */
+    const kc = srKindCounts(rows, srState.volList);
     document.querySelectorAll('#srKindSeg button').forEach(b => {
       const k = b.getAttribute('data-kind');
-      b.textContent = k === 'all' ? '全部（' + c.support + '）'
-        : k === 'intact' ? '完好支撑（' + c.intact + '）' : '翻转支撑（' + c.flipped + '）';
+      b.textContent = k === 'all' ? '全部（' + kc.all + '）'
+        : k === 'intact' ? '完好支撑（' + kc.intact + '）' : '翻转支撑（' + kc.flipped + '）';
     });
     document.querySelectorAll('#srVolSeg button').forEach(b => {
       const k = b.getAttribute('data-vol');
       b.textContent = k === 'all' ? '全部（' + c.support + '）'
         : k === 'expansion' ? '放量（' + c.expansion + '）' : '缩量（' + c.contraction + '）';
     });
-
-    let list = srFilter(rows, srState);
-    const q = srState.search.trim().toLowerCase();
-    if (q) list = list.filter(r => (r.symbol + ' ' + (r.name || '')).toLowerCase().includes(q));
     $('srCards').innerHTML = list.length
       ? list.map(srCardHtml).join('')
       : '<div class="empty">暂无进入该名单的票</div>';
@@ -1274,6 +1283,7 @@ if (typeof document !== 'undefined') {
   }));
   document.querySelectorAll('#srVolSeg button').forEach(b => b.addEventListener('click', () => {
     srState.volList = b.getAttribute('data-vol');
+    srState.kind = 'all'; /* 点量能看该量能全部名单，支撑类型重置，避免叠加后只剩交集 */
     renderSr();
   }));
   document.querySelectorAll('#srKindSeg button').forEach(b => b.addEventListener('click', () => {
