@@ -13,6 +13,7 @@ const GIST_CHUNK_RE = /^workbench-data-(\d+)\.json$/;
 const GIST_MANIFEST_FORMAT = 'workbench-chunked-v1';
 const LS_SYNC_META = 'workbench-sync-meta-v1';
 const LS_CONFLICTS = 'workbench-conflict-backups-v1';
+const LS_PRE_SYNC = 'workbench-pre-sync-backups-v1';
 const MODULE_KEYS = ['workbench', 'asset', 'trade', 'review'];
 
 const SR_SITES = {
@@ -42,6 +43,25 @@ function emptyState() {
 function isValidStateShape(s) {
   return !!s && typeof s === 'object' && !!s.modules && typeof s.modules === 'object';
 }
+/* 模块是否为空壳（无任何真实记录）。空壳可能来自启动竞态下模块先于数据
+   加载挂载、或新设备首次打开。铁律：空数据永不覆盖有数据，不看时间戳。 */
+function moduleIsEmpty(k, m) {
+  if (!m || typeof m !== 'object') return true;
+  const arr = key => Array.isArray(m[key]) && m[key].length > 0;
+  if (k === 'asset') {
+    if (['accounts', 'ledger', 'positions', 'debts', 'history', 'transfers', 'dca'].some(arr)) return false;
+    if (Array.isArray(m.gateFunding) && m.gateFunding.some(x => x && (x.kind === 'leg' || x.kind === 'close' || x.kind === 'fee'))) return false;
+    if (m.goalTarget != null || arr('mileLog') || arr('mileMarks') || arr('assetMonths')) return false;
+    return true;
+  }
+  if (k === 'trade') return !arr('trades');
+  if (k === 'review') {
+    if (arr('entries')) return false;
+    const parts = (Array.isArray(m.partitions) ? m.partitions : []).filter(p => p && !p.deleted && p.id !== 'inbox');
+    return parts.length === 0;
+  }
+  return false; /* workbench 及未知模块不按空处理 */
+}
 function mergeState(a, b) {
   const out = emptyState();
   const keys = new Set([...Object.keys(out.modules),
@@ -51,6 +71,8 @@ function mergeState(a, b) {
     const mb = b && b.modules ? b.modules[k] : null;
     if (!ma) { out.modules[k] = mb || out.modules[k] || null; continue; }
     if (!mb) { out.modules[k] = ma; continue; }
+    const ea = moduleIsEmpty(k, ma), eb = moduleIsEmpty(k, mb);
+    if (ea !== eb) { out.modules[k] = ea ? mb : ma; continue; }
     out.modules[k] = (mb.updatedAt || 0) > (ma.updatedAt || 0) ? mb : ma;
   }
   if (!out.modules.workbench || typeof out.modules.workbench !== 'object') {
@@ -77,7 +99,7 @@ function moduleContentKey(m) {
 }
 function planSync(local, remote, base) {
   const out = emptyState();
-  const pulled = [], pushed = [], conflicts = [];
+  const pulled = [], pushed = [], conflicts = [], recovered = [];
   const keys = new Set([...MODULE_KEYS,
     ...Object.keys((local && local.modules) || {}),
     ...Object.keys((remote && remote.modules) || {})]);
@@ -85,8 +107,18 @@ function planSync(local, remote, base) {
     const L = local && local.modules ? local.modules[k] : null;
     const R = remote && remote.modules ? remote.modules[k] : null;
     if (!L && !R) { out.modules[k] = out.modules[k] || null; continue; }
-    if (!R) { out.modules[k] = L; if ((L.updatedAt || 0) > 0) pushed.push(k); continue; }
+    if (!R) { out.modules[k] = L; if ((L.updatedAt || 0) > 0 && !moduleIsEmpty(k, L)) pushed.push(k); continue; }
     if (!L) { out.modules[k] = R; pulled.push(k); continue; }
+    /* 空壳永不覆盖有数据（不看时间戳、不看 base）：空壳的 updatedAt 可能
+       被缓存保存保留成真数据的时间戳，按新者胜会把真数据整份盖掉。
+       本机空、远端有 → 拉远端；本机有、远端空 → 推本机把远端恢复。 */
+    const lEmpty = moduleIsEmpty(k, L), rEmpty = moduleIsEmpty(k, R);
+    if (lEmpty !== rEmpty) {
+      if (lEmpty) { out.modules[k] = R; pulled.push(k); }
+      else { out.modules[k] = L; pushed.push(k); }
+      recovered.push(k);
+      continue;
+    }
     const baseAt = base && typeof base[k] === 'number' ? base[k] : null;
     const sameContent = moduleContentKey(L) === moduleContentKey(R);
     if (baseAt === null) {
@@ -119,7 +151,7 @@ function planSync(local, remote, base) {
     out.modules.workbench = emptyState().modules.workbench;
   }
   if (!out.modules.workbench.prefs) out.modules.workbench.prefs = { srMarket: 'A' };
-  return { state: out, pulled, pushed, conflicts,
+  return { state: out, pulled, pushed, conflicts, recovered,
     needPush: pushed.length > 0 || conflicts.length > 0 || !remote };
 }
 function syncBaseOf(state) {
@@ -443,7 +475,7 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, moduleIsEmpty, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
 }
 
 if (typeof document !== 'undefined') {
@@ -510,6 +542,7 @@ if (typeof document !== 'undefined') {
   }
   function prefs() { return state.modules.workbench.prefs; }
   async function savePrefs(patch) {
+    if (!loaded) return; /* 加载前 state 是空壳，落盘会覆盖真数据 */
     Object.assign(prefs(), patch);
     state.modules.workbench.updatedAt = Date.now();
     await persist();
@@ -612,12 +645,21 @@ if (typeof document !== 'undefined') {
          不触发上传，绝不冒充真实改动去覆盖另一台设备。 */
       setData: (data, opts) => {
         if (!data || typeof data !== 'object') return;
+        if (!loaded) return; /* 数据未加载完时模块内存是空壳，任何保存都不能落盘 */
         if ((moduleGen[name] || 0) !== gen) {
           if (mounted[name]) mountModule(name, false, true);
           return;
         }
         const kind = opts && opts.kind === 'cache' ? 'cache' : 'edit';
         const prev = state.modules[name];
+        /* 空壳永不覆盖有数据：启动竞态/旧内存的空保存直接忽略并重挂，
+           只有用户明确清空（allowEmpty）才放行。 */
+        if (!(opts && opts.allowEmpty) && prev && !moduleIsEmpty(name, prev) && moduleIsEmpty(name, data)) {
+          bumpModuleGen(name);
+          if (mounted[name]) mountModule(name, false, true);
+          setStatus('已阻止空数据覆盖' + ((NAV.find(n => n.id === name) || {}).label || name) + '，数据已恢复显示');
+          return;
+        }
         if (kind === 'cache') {
           data.updatedAt = prev && typeof prev.updatedAt === 'number' ? prev.updatedAt : (data.updatedAt || 0);
           state.modules[name] = data;
@@ -642,6 +684,10 @@ if (typeof document !== 'undefined') {
     const mod = MODULES[name];
     const box = $('mod-' + name);
     if (!mod || !box) return;
+    /* 数据加载完成前不挂载：此时 state 还是空壳，模块会把空数据当真数据，
+       加载后又因「已挂载」不重挂，空壳保存会覆盖真数据。加载完成后
+       启动流程会挂载当前视图。 */
+    if (!loaded) return;
     /* 已挂载模块不重复挂载：重复挂载会重置模块内页签/滚动，
        并再次触发模块内自动刷新与同步。数据被同步/导入改动时才 force。 */
     if (mounted[name] && !quick && !force) return;
@@ -691,7 +737,8 @@ if (typeof document !== 'undefined') {
       if (!mod || !mod.importLegacy) continue;
       let data = null;
       try { data = mod.importLegacy(obj); } catch (e) { data = null; }
-      if (data) {
+      /* 空导入不覆盖已有数据（文件选错/空文件时保住本机数据） */
+      if (data && !(moduleIsEmpty(name, data) && state.modules[name] && !moduleIsEmpty(name, state.modules[name]))) {
         data.updatedAt = Date.now();
         state.modules[name] = data;
         return name;
@@ -704,6 +751,7 @@ if (typeof document !== 'undefined') {
     const f = e.target.files && e.target.files[0];
     e.target.value = '';
     if (!f) return;
+    if (!loaded) { setStatus('数据加载中，稍后再导入'); return; }
     try {
       const obj = JSON.parse(await f.text());
       const name = tryImportLegacy(obj);
@@ -729,7 +777,8 @@ if (typeof document !== 'undefined') {
           const text = await gistFileText(files[LEGACY_FILES[name]], fetchRawText);
           data = mod.importLegacy(JSON.parse(text));
         }
-        if (data) { data.updatedAt = Date.now(); state.modules[name] = data; imported.push(name); }
+        /* 旧文件是空数据就不导入、不打新时间戳，避免空壳被推上 Gist */
+        if (data && !moduleIsEmpty(name, data)) { data.updatedAt = Date.now(); state.modules[name] = data; imported.push(name); }
       } catch (e) { /* 旧文件损坏不阻断同步 */ }
     }
     return imported;
@@ -742,8 +791,74 @@ if (typeof document !== 'undefined') {
     $('sToken').value = s.token;
     $('testResult').textContent = '';
     $('syncResult').textContent = '';
+    refreshRestoreButtons();
     $('settingsModal').classList.remove('hidden');
   }
+  /* 数据恢复入口：同步前快照（整份）与冲突备份（单模块），都在本机
+     localStorage。恢复后打新时间戳并同步，另一台会拉到恢复的数据。 */
+  function readJsonList(key) {
+    try { const v = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(v) ? v : []; }
+    catch (e) { return []; }
+  }
+  function refreshRestoreButtons() {
+    const pre = readJsonList(LS_PRE_SYNC);
+    const con = readJsonList(LS_CONFLICTS);
+    const b1 = $('btnRestorePreSync'), b2 = $('btnRestoreConflict');
+    if (b1) {
+      b1.disabled = !pre.length;
+      b1.textContent = pre.length
+        ? '恢复同步前备份（' + new Date(pre[pre.length - 1].at).toLocaleString() + '）'
+        : '恢复同步前备份（无）';
+    }
+    if (b2) {
+      const last = con[con.length - 1];
+      b2.disabled = !con.length;
+      b2.textContent = last
+        ? '恢复冲突备份（' + ((NAV.find(n => n.id === last.module) || {}).label || last.module) +
+          ' · ' + new Date(last.at).toLocaleString() + '）'
+        : '恢复冲突备份（无）';
+    }
+  }
+  async function applyRestoredState(nextState, onlyModule) {
+    if (onlyModule) {
+      const data = nextState;
+      data.updatedAt = Date.now();
+      state.modules[onlyModule] = data;
+      bumpModuleGen(onlyModule);
+      if (mounted[onlyModule]) mountModule(onlyModule, false, true);
+    } else {
+      state = mergeState(emptyState(), nextState);
+      for (const name of ['asset', 'trade', 'review']) {
+        if (state.modules[name]) state.modules[name].updatedAt = Date.now();
+        bumpModuleGen(name);
+        if (mounted[name]) mountModule(name, false, true);
+      }
+    }
+    await persist();
+    renderHome();
+    scheduleSync();
+  }
+  $('btnRestorePreSync').addEventListener('click', async () => {
+    const pre = readJsonList(LS_PRE_SYNC);
+    const last = pre[pre.length - 1];
+    if (!last || !isValidStateShape(last.state)) { setStatus('没有可恢复的同步前备份'); return; }
+    if (!confirm('恢复到 ' + new Date(last.at).toLocaleString() + ' 同步前的数据？当前数据会被这份备份替换，并同步到另一台。')) return;
+    savePreSyncBackup(state);
+    await applyRestoredState(last.state, null);
+    setStatus('已恢复同步前备份，正在同步');
+    refreshRestoreButtons();
+  });
+  $('btnRestoreConflict').addEventListener('click', async () => {
+    const con = readJsonList(LS_CONFLICTS);
+    const last = con[con.length - 1];
+    if (!last || !last.data) { setStatus('没有可恢复的冲突备份'); return; }
+    const label = (NAV.find(n => n.id === last.module) || {}).label || last.module;
+    if (!confirm('恢复冲突备份里的' + label + '数据（' + new Date(last.at).toLocaleString() + '）？当前' + label + '数据会被替换，并同步到另一台。')) return;
+    savePreSyncBackup(state);
+    await applyRestoredState(last.data, last.module);
+    setStatus('已恢复冲突备份（' + label + '），正在同步');
+    refreshRestoreButtons();
+  });
   function closeSettings() { $('settingsModal').classList.add('hidden'); }
   $('btnSettings').addEventListener('click', openSettings);
   $('btnSettingsSide').addEventListener('click', openSettings);
@@ -766,6 +881,19 @@ if (typeof document !== 'undefined') {
   });
 
   let syncing = false, syncQueued = false;
+  /* 同步前本机快照：每次同步真正改动本机数据前，先把当前整份状态存一份
+     到 localStorage（保留最近 3 份），同步出任何问题都能在设置里恢复。 */
+  function savePreSyncBackup(snapshot) {
+    try {
+      const prev = JSON.parse(localStorage.getItem(LS_PRE_SYNC) || '[]');
+      prev.push({ at: Date.now(), state: snapshot });
+      let keep = prev.slice(-3);
+      for (;;) {
+        try { localStorage.setItem(LS_PRE_SYNC, JSON.stringify(keep)); return; }
+        catch (e) { if (keep.length <= 1) return; keep = keep.slice(1); }
+      }
+    } catch (e) {}
+  }
   function saveConflictBackups(conflicts) {
     if (!conflicts.length) return;
     try {
@@ -797,6 +925,7 @@ if (typeof document !== 'undefined') {
       const gist = await r.json();
       const remote = await readGistState(gist, fetchRawText);
       const meta = syncMeta();
+      savePreSyncBackup(state);
       const plan = planSync(state, remote, meta.base || null);
       state = plan.state;
       const imported = await importLegacyFromGist(gist, fetchRawText);
@@ -833,6 +962,8 @@ if (typeof document !== 'undefined') {
       if (plan.conflicts.length) {
         msg = '同步冲突：' + plan.conflicts.map(c => label(c.module)).join('、') +
           '两边都改过，已保留较新一份，另一份已备份 · ' + time;
+      } else if (plan.recovered && plan.recovered.length) {
+        msg = '已阻止空数据覆盖，' + plan.recovered.map(label).join('、') + '数据已保留/恢复 · ' + time;
       } else if (plan.pulled.length && needPush) {
         msg = '已拉取更新（' + plan.pulled.map(label).join('、') + '）并上传 · ' + time;
       } else if (plan.pulled.length) {

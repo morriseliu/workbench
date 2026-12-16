@@ -150,13 +150,13 @@ function recalcPos(p){
 }
 /* save() = 用户真实改动（刷 updatedAt 并上传）；
    save('cache') = 行情/汇率/自动派生，只存本机，绝不冒充改动覆盖另一台。 */
-function save(kind){
+function save(kind,opts){
   if(!ctxRef || typeof ctxRef.setData!=='function') return;
   const payload=JSON.parse(JSON.stringify(S));
   const str=JSON.stringify(payload);
   if(str===lastSent) return;
   lastSent=str;
-  ctxRef.setData(payload,{kind:kind==='cache'?'cache':'edit'});
+  ctxRef.setData(payload,{kind:kind==='cache'?'cache':'edit',allowEmpty:!!(opts&&opts.allowEmpty)});
 }
 function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,6); }
 function today(){ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
@@ -4216,7 +4216,7 @@ function importAll(ev){
   r.readAsText(f); ev.target.value='';
 }
 function clearAll(){ if(!confirm('确定清空全部数据？'))return;
-  const rates=S.rates; S=emptyData(); S.rates=rates; save(); renderAll(); toast('已清空'); }
+  const rates=S.rates; S=emptyData(); S.rates=rates; save('edit',{allowEmpty:true}); renderAll(); toast('已清空'); }
 
 function setQuickAcc(id){ S.quickAccId=id||''; save(); }
 function renderQuick(){
