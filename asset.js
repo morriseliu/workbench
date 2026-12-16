@@ -148,13 +148,15 @@ function recalcPos(p){
   }
   p.trades=tr; p.qty=qty; p.cost=qty?r(ct/qty):(+p.cost||0); p.realizedPnl=r(real);
 }
-function save(){
+/* save() = 用户真实改动（刷 updatedAt 并上传）；
+   save('cache') = 行情/汇率/自动派生，只存本机，绝不冒充改动覆盖另一台。 */
+function save(kind){
   if(!ctxRef || typeof ctxRef.setData!=='function') return;
   const payload=JSON.parse(JSON.stringify(S));
   const str=JSON.stringify(payload);
   if(str===lastSent) return;
   lastSent=str;
-  ctxRef.setData(payload);
+  ctxRef.setData(payload,{kind:kind==='cache'?'cache':'edit'});
 }
 function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,6); }
 function today(){ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
@@ -583,11 +585,11 @@ function captureMileLog(cum){
   if(!Array.isArray(S.mileMarks)) S.mileMarks=[{tier:500,first:'2026-10-10',source:'user'}];
   const d=today(), v=roundMoney(+cum);
   const last=S.mileLog[S.mileLog.length-1];
-  if(last&&last.date===d){ if(Math.abs((+last.cum||0)-v)>0.005){ last.cum=v; save(); } return; }
+  if(last&&last.date===d){ if(Math.abs((+last.cum||0)-v)>0.005){ last.cum=v; save('cache'); } return; }
   if(last&&last.date>d) return;
   S.mileLog.push({date:d,cum:v});
   if(S.mileLog.length>1200) S.mileLog=S.mileLog.slice(-1200);
-  save();
+  save('cache');
 }
 function mileStats(){
   const log=(Array.isArray(S.mileLog)?S.mileLog.slice():[]).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
@@ -1116,7 +1118,7 @@ async function refreshQuotes(manual){
      手动刷新或距上次超过 5 分钟才更新刷新时间。 */
   if(isManual || afterQuote!==beforeQuote || nowMs-(S.lastRefresh||0)>5*60e3){
     S.lastRefresh=Date.now();
-    save();
+    save('cache');
   }
   renderAll();
   await syncFx();
@@ -1510,13 +1512,13 @@ async function syncFx(opts){
     if(!snap){
       const msg=err||'没有读到交易复盘数据，余额保持不变';
       accs.forEach(a=>{ const fx=fxEnsure(a); fx.error=msg; });
-      save(); renderAll();
+      save('cache'); renderAll();
       if(opts.manual) toast(msg);
       return {ok:false, error:msg};
     }
     snap.source=source;
     accs.forEach(a=>applyFxSnapshot(a, snap));
-    save(); renderAll();
+    save('cache'); renderAll();
     if(opts.manual) toast('外汇账户已同步');
     return {ok:true, source, balance:accs[0].balance};
   }finally{ fxSyncing=false; }
@@ -1685,7 +1687,7 @@ async function autoDailyClose(force){
     S.history.sort((a,b)=>a.date.localeCompare(b.date));
     if(S.history.length>400) S.history=S.history.slice(-400);
     S.autoClose={end,at:now,failed,v:2};
-    save(); renderAll();
+    save('cache'); renderAll();
   }finally{ autoBusy=false; renderAutoU(); }
 }
 function needsHistoryRepair(){ return !S.autoClose || S.autoClose.v!==2; }
@@ -1890,7 +1892,7 @@ function captureAssetMonths(){
     cur.asOf=today(); cur.assets=live; cur.frozen=false; cur.source='live'; changed=true;
   }
   S.assetMonths.sort((a,b)=>String(a.ym).localeCompare(String(b.ym)));
-  if(changed) save();
+  if(changed) save('cache');
 }
 function renderMonthAssets(){
   const sc=byId('monthScroll'); if(!sc) return;
@@ -2600,7 +2602,7 @@ async function gfRefreshBody(opts){
     S.gateFunding=rest.concat(assembled.rows, [{kind:'meta', at:Date.now(), error:'', gaps:assembled.gaps, specs}]);
     gfStatusText='';
     gfAutoErr=''; gfAutoN=0; gfAutoStop=false;
-    save(); renderAll();
+    save('cache'); renderAll();
     const miss=assembled.rows.filter(r=>!r.excluded && !gfHasActual(r) && r.estimated==null).length;
     if(!opts.quiet){
       if(opts.auto){
@@ -2619,7 +2621,7 @@ async function gfRefreshBody(opts){
     const rest=gfEnsure().filter(x=>!x || x.kind!=='meta');
     rest.push(Object.assign({}, prev, {kind:'meta', error:msg}));
     S.gateFunding=rest;
-    save(); renderAll();
+    save('cache'); renderAll();
     if(!opts.quiet){
       toast((gfAutoStop&&opts.auto)
         ? ('自动同步已暂停：'+msg+'。已保留上次估算，可点「同步资金费」再试')
@@ -4468,7 +4470,7 @@ function mount(container,ctx){
   }
   if(hasAnyData(S)){
     setTimeout(function(){ gfPollQuotes(); },900);
-    fetchRates().then(function(){ save(); renderRates(); renderGateFunding(); renderAll(); });
+    fetchRates().then(function(){ save('cache'); renderRates(); renderGateFunding(); renderAll(); });
     setTimeout(function(){ autoDailyClose(); },2500);
     setTimeout(function(){ syncFx(); },800);
     setTimeout(function(){ refreshQuotes(false); },500);

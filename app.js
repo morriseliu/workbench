@@ -11,6 +11,9 @@ const GIST_FILE = 'workbench-data.json';
 const GIST_CHUNK_MAX_BYTES = 800 * 1024; /* Gist API 对 >1MB 文件截断内容，每块控制在 800KB 内 */
 const GIST_CHUNK_RE = /^workbench-data-(\d+)\.json$/;
 const GIST_MANIFEST_FORMAT = 'workbench-chunked-v1';
+const LS_SYNC_META = 'workbench-sync-meta-v1';
+const LS_CONFLICTS = 'workbench-conflict-backups-v1';
+const MODULE_KEYS = ['workbench', 'asset', 'trade', 'review'];
 
 const SR_SITES = {
   orig: { label: '原版', base: 'https://morriseliu.github.io/support-resistance-zones/' },
@@ -55,6 +58,77 @@ function mergeState(a, b) {
   }
   if (!out.modules.workbench.prefs) out.modules.workbench.prefs = { srMarket: 'A' };
   return out;
+}
+
+
+/* 同步计划（防覆盖核心）：updatedAt 只代表用户真实编辑时间，行情/汇率等
+   缓存保存不刷 updatedAt（见 moduleCtx.setData 的 kind）。
+   base = 上次成功同步时各模块的 updatedAt（存本机，不同步）。
+   - 本机无真实改动（updatedAt == base）：只拉不推，远端新就采用远端。
+   - 只有本机改了：推本机。只有远端改了：拉远端。
+   - 两边都改了且内容不同：冲突，新者为正本，旧者进冲突备份并提示，
+     绝不静默整份覆盖。
+   - base 未知（首次同步/升级后第一次）：退回按 updatedAt 新者胜，
+     此时 updatedAt 已只认真实编辑，不再被行情刷新污染。 */
+function moduleContentKey(m) {
+  if (!m) return '';
+  const c = Object.assign({}, m); delete c.updatedAt;
+  return JSON.stringify(c);
+}
+function planSync(local, remote, base) {
+  const out = emptyState();
+  const pulled = [], pushed = [], conflicts = [];
+  const keys = new Set([...MODULE_KEYS,
+    ...Object.keys((local && local.modules) || {}),
+    ...Object.keys((remote && remote.modules) || {})]);
+  for (const k of keys) {
+    const L = local && local.modules ? local.modules[k] : null;
+    const R = remote && remote.modules ? remote.modules[k] : null;
+    if (!L && !R) { out.modules[k] = out.modules[k] || null; continue; }
+    if (!R) { out.modules[k] = L; if ((L.updatedAt || 0) > 0) pushed.push(k); continue; }
+    if (!L) { out.modules[k] = R; pulled.push(k); continue; }
+    const baseAt = base && typeof base[k] === 'number' ? base[k] : null;
+    const sameContent = moduleContentKey(L) === moduleContentKey(R);
+    if (baseAt === null) {
+      /* 升级后首次同步：旧数据的 updatedAt 可能已被行情刷新污染，
+         内容不同就按冲突处理（新者为正本、旧者备份并提示），不静默覆盖。 */
+      if (sameContent) { out.modules[k] = (R.updatedAt || 0) > (L.updatedAt || 0) ? R : L; continue; }
+      const localWins = (L.updatedAt || 0) >= (R.updatedAt || 0);
+      out.modules[k] = localWins ? L : R;
+      conflicts.push({ module: k, kept: localWins ? 'local' : 'remote',
+        loser: localWins ? R : L, winnerUpdatedAt: Math.max(L.updatedAt || 0, R.updatedAt || 0) });
+      if (localWins) pushed.push(k); else pulled.push(k);
+      continue;
+    }
+    const localChanged = (L.updatedAt || 0) !== baseAt;
+    const remoteChanged = (R.updatedAt || 0) !== baseAt;
+    if (localChanged && remoteChanged && !sameContent) {
+      const localWins = (L.updatedAt || 0) >= (R.updatedAt || 0);
+      out.modules[k] = localWins ? L : R;
+      conflicts.push({ module: k, kept: localWins ? 'local' : 'remote',
+        loser: localWins ? R : L, winnerUpdatedAt: Math.max(L.updatedAt || 0, R.updatedAt || 0) });
+      if (localWins) pushed.push(k); else pulled.push(k);
+    } else if (remoteChanged && !localChanged) {
+      out.modules[k] = R; pulled.push(k);
+    } else {
+      out.modules[k] = L;
+      if (localChanged) pushed.push(k);
+    }
+  }
+  if (!out.modules.workbench || typeof out.modules.workbench !== 'object') {
+    out.modules.workbench = emptyState().modules.workbench;
+  }
+  if (!out.modules.workbench.prefs) out.modules.workbench.prefs = { srMarket: 'A' };
+  return { state: out, pulled, pushed, conflicts,
+    needPush: pushed.length > 0 || conflicts.length > 0 || !remote };
+}
+function syncBaseOf(state) {
+  const base = {};
+  for (const k of MODULE_KEYS) {
+    const m = state && state.modules ? state.modules[k] : null;
+    base[k] = m && typeof m.updatedAt === 'number' ? m.updatedAt : 0;
+  }
+  return base;
 }
 
 /* 同步诊断：token/Gist ID 粘贴时可能带入空格换行、全角字符、中文标点、零宽字符，
@@ -369,7 +443,7 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
 }
 
 if (typeof document !== 'undefined') {
@@ -490,7 +564,7 @@ if (typeof document !== 'undefined') {
       : id === 'home' ? '工作台' : NAV.find(n => n.id === id).label;
     if (id === 'sr') ensureSrData();
     if (id === 'home') renderHome();
-    if (MODULES[id]) mountModule(id);
+    if (MODULES[id]) { mountModule(id); maybeSyncIfStale(); }
     if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
     window.scrollTo(0, 0);
   }
@@ -517,14 +591,42 @@ if (typeof document !== 'undefined') {
   /* ---- 资产/交易/复盘模块 ---- */
   const MODULES = (typeof window !== 'undefined' && window.WBModules) || {};
   const mounted = {};
+  /* 模块代际：同步拉取/导入替换了模块数据就 +1。旧代际的模块内存（旧 S）
+     再 save 一律忽略并触发重挂，防旧内存二次覆盖新数据。 */
+  const moduleGen = {};
+  function bumpModuleGen(name) { moduleGen[name] = (moduleGen[name] || 0) + 1; }
+  function syncMeta() {
+    try { return JSON.parse(localStorage.getItem(LS_SYNC_META) || '{}') || {}; }
+    catch (e) { return {}; }
+  }
+  function saveSyncMeta(patch) {
+    try { localStorage.setItem(LS_SYNC_META, JSON.stringify(Object.assign(syncMeta(), patch))); }
+    catch (e) {}
+  }
   function moduleCtx(name) {
+    const gen = moduleGen[name] || 0;
     return {
       getData: () => state.modules[name] || null,
-      setData: data => {
+      /* kind='edit'（默认）：用户真实改动，刷 updatedAt 并触发上传。
+         kind='cache'：行情/汇率/自动派生数据，只存本机，不刷 updatedAt、
+         不触发上传，绝不冒充真实改动去覆盖另一台设备。 */
+      setData: (data, opts) => {
         if (!data || typeof data !== 'object') return;
-        data.updatedAt = Date.now();
-        state.modules[name] = data;
-        persist().then(() => scheduleSync());
+        if ((moduleGen[name] || 0) !== gen) {
+          if (mounted[name]) mountModule(name, false, true);
+          return;
+        }
+        const kind = opts && opts.kind === 'cache' ? 'cache' : 'edit';
+        const prev = state.modules[name];
+        if (kind === 'cache') {
+          data.updatedAt = prev && typeof prev.updatedAt === 'number' ? prev.updatedAt : (data.updatedAt || 0);
+          state.modules[name] = data;
+          persist();
+        } else {
+          data.updatedAt = Math.max(Date.now(), ((prev && prev.updatedAt) || 0) + 1);
+          state.modules[name] = data;
+          persist().then(() => scheduleSync());
+        }
         renderHome();
       },
       toast: msg => setStatus(msg),
@@ -606,6 +708,7 @@ if (typeof document !== 'undefined') {
       const obj = JSON.parse(await f.text());
       const name = tryImportLegacy(obj);
       if (!name) { setStatus('无法识别这个数据文件'); return; }
+      bumpModuleGen(name);
       await persist(); scheduleSync(); renderHome();
       if (mounted[name]) mountModule(name, false, true);
       setStatus('旧数据已导入：' + NAV.find(n => n.id === name).label);
@@ -663,6 +766,15 @@ if (typeof document !== 'undefined') {
   });
 
   let syncing = false, syncQueued = false;
+  function saveConflictBackups(conflicts) {
+    if (!conflicts.length) return;
+    try {
+      const prev = JSON.parse(localStorage.getItem(LS_CONFLICTS) || '[]');
+      const now = Date.now();
+      for (const c of conflicts) prev.push({ at: now, module: c.module, kept: c.kept, data: c.loser });
+      localStorage.setItem(LS_CONFLICTS, JSON.stringify(prev.slice(-10)));
+    } catch (e) {}
+  }
   async function gistSync() {
     if (!loaded) { setStatus('数据加载中，稍后再同步'); return false; }
     const s = settings();
@@ -679,31 +791,58 @@ if (typeof document !== 'undefined') {
       if (!r.ok) throw httpSyncError('读取', r.status);
       return r.text();
     };
-    const curBefore = MODULES[curView] ? JSON.stringify(state.modules[curView] || null) : null;
     try {
       const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
       if (!r.ok) throw httpSyncError('读取', r.status);
       const gist = await r.json();
       const remote = await readGistState(gist, fetchRawText);
-      if (remote) state = mergeState(state, remote);
-      await importLegacyFromGist(gist, fetchRawText);
-      const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
-      const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
-        method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!w.ok) throw httpSyncError('写入', w.status);
+      const meta = syncMeta();
+      const plan = planSync(state, remote, meta.base || null);
+      state = plan.state;
+      const imported = await importLegacyFromGist(gist, fetchRawText);
+      const needPush = plan.needPush || imported.length > 0;
+      if (needPush) {
+        const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
+        /* 冲突备份随同一次写入存进 Gist，另一台也能取回，不只留本机。 */
+        for (const c of plan.conflicts) {
+          payload.files['workbench-conflict-' + c.module + '-' + Date.now() + '.json'] =
+            { content: JSON.stringify({ module: c.module, kept: c.kept, at: Date.now(), data: c.loser }) };
+        }
+        const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
+          method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!w.ok) throw httpSyncError('写入', w.status);
+      }
+      saveConflictBackups(plan.conflicts);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
+      saveSyncMeta({ base: syncBaseOf(state), lastSyncAt: Date.now() });
       try {
         renderHome();
-        /* 同步成功不等于数据变化：本地保存触发的同步合并结果与本地一致，
-           无变化时绝不重挂载当前模块（会重置页签/滚动，如资产投资页跳回今日）。 */
-        if (MODULES[curView] && mounted[curView] &&
-            JSON.stringify(state.modules[curView] || null) !== curBefore) {
-          mountModule(curView, false, true);
+        /* 拉取/导入改了哪个已挂载模块，就失效并重挂哪个（不只当前视图），
+           旧内存靠代际守卫挡住，弹窗打开时 mountModule 自行延后。 */
+        const changed = new Set([...plan.pulled, ...imported]);
+        for (const name of changed) {
+          bumpModuleGen(name);
+          if (mounted[name]) mountModule(name, false, true);
         }
       } catch (e) { /* 渲染异常不把已成功的同步报成失败 */ }
-      setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
+      const label = k => (NAV.find(n => n.id === k) || {}).label || k;
+      const time = new Date().toLocaleTimeString();
+      let msg;
+      if (plan.conflicts.length) {
+        msg = '同步冲突：' + plan.conflicts.map(c => label(c.module)).join('、') +
+          '两边都改过，已保留较新一份，另一份已备份 · ' + time;
+      } else if (plan.pulled.length && needPush) {
+        msg = '已拉取更新（' + plan.pulled.map(label).join('、') + '）并上传 · ' + time;
+      } else if (plan.pulled.length) {
+        msg = '已拉取更新（' + plan.pulled.map(label).join('、') + '）· ' + time;
+      } else if (needPush) {
+        msg = '已上传到私有 Gist · ' + time;
+      } else {
+        msg = '已同步，无变化 · ' + time;
+      }
+      setStatus(msg + limitTag());
       return true;
     } catch (e) {
       setStatus('同步失败：' + errText(e) + limitTag());
@@ -712,6 +851,15 @@ if (typeof document !== 'undefined') {
       syncing = false;
       if (syncQueued) { syncQueued = false; gistSync(); }
     }
+  }
+  /* 打开先拉取：启动/切回前台/进入模块时，距上次成功同步超 60 秒先同步。
+     本机无真实改动时 gistSync 只拉不推，不会拿旧快照覆盖远端。 */
+  function maybeSyncIfStale() {
+    if (!loaded || syncing) return;
+    const s = settings();
+    if (!s.gistId || !s.token) return;
+    if (Date.now() - (syncMeta().lastSyncAt || 0) < 60000) return;
+    gistSync();
   }
   function scheduleSync() {
     const s = settings();
@@ -1410,8 +1558,12 @@ if (typeof document !== 'undefined') {
     setStatus(store.getMode() === 'ls' ? '本机存储受限' : '');
     renderHome();
     if (MODULES[curView]) mountModule(curView);
+    maybeSyncIfStale();
   }).catch(() => {
     setStatus('加载失败');
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') maybeSyncIfStale();
   });
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
