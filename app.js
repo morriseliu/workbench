@@ -1243,10 +1243,12 @@ if (typeof document !== 'undefined') {
     $('srDangerControls').classList.toggle('hidden', srState.view !== 'danger');
     $('srAllSection').classList.toggle('hidden', srState.view !== 'all');
     $('srHistorySection').classList.toggle('hidden', srState.view !== 'history');
+    $('srRemovedSection').classList.toggle('hidden', srState.view !== 'removed');
     renderSrBanner();
     renderSrNotes();
     if (srState.view === 'all') { renderSrAll(); return; }
     if (srState.view === 'history') { renderHistory(); return; }
+    if (srState.view === 'removed') { renderSrRemoved(); return; }
 
     const rows = mergedRows(srState.market);
     if (!rows) {
@@ -1469,6 +1471,49 @@ if (typeof document !== 'undefined') {
       });
     }
     $('historyNote').textContent = data.excluded_note || data.note || '';
+    renderHistoryRemoved(entry.snapshot_date_a || entry.benchmark_date || histState.date);
+  }
+
+
+  /* 今日移走 / 历史移走 (2026-12-17): 读原版站 data/removed.json，
+     完好支撑名单被移走的股票和原因，口径与两站一致。 */
+  let srRemovedCache = null;
+  async function loadSrRemoved() {
+    if (!srRemovedCache) srRemovedCache = await fetchJSON(bust(SR_SITES.orig.base + 'data/removed.json'), '移走名单');
+    return srRemovedCache;
+  }
+  function removedCardsHtml(items) {
+    if (!items.length) return '<div class="empty">这天没有移走的</div>';
+    return items.map(r =>
+      '<div class="srcard"><div class="top"><span class="name">' + esc(r.symbol) + ' ' + esc(r.name || '') + '</span>' +
+      '<span class="close">' + (r.prev_close == null ? '—' : r.prev_close.toFixed(2)) + ' → ' +
+      (r.close == null ? '—' : r.close.toFixed(2)) + ' 元 ' + pctSpan(r.pct) + '</span></div>' +
+      '<div class="meta">' + esc(r.reason) +
+      (r.reason === '涨离支撑区' && r.distance != null ? '（距离 ' + fmtPct(r.distance) + '）' : '') + '</div></div>').join('');
+  }
+  async function renderSrRemoved() {
+    try {
+      const hist = await loadSrRemoved();
+      const keys = Object.keys(hist).sort();
+      const key = keys[keys.length - 1];
+      if (!key) { $('srRemovedMeta').textContent = '还没有移走记录'; return; }
+      $('srRemovedMeta').innerHTML = '<b>' + key + '</b> 从完好支撑名单移走 <b>' + hist[key].removed.length +
+        '</b> 只（跟 ' + hist[key].prev_date + ' 名单比）';
+      $('srRemovedCards').innerHTML = removedCardsHtml(hist[key].removed);
+    } catch (e) {
+      $('srRemovedMeta').textContent = '移走名单取不到，点刷新数据重试';
+    }
+  }
+  async function renderHistoryRemoved(snapshotDate) {
+    const el = $('historyRemoved');
+    if (!el) return;
+    try {
+      const hist = await loadSrRemoved();
+      const e = snapshotDate ? hist[snapshotDate] : null;
+      el.innerHTML = e
+        ? '<div class="sectitle" style="margin-top:16px">这天从完好支撑移走（' + e.removed.length + ' 只）</div>' + removedCardsHtml(e.removed)
+        : '<div class="sectitle" style="margin-top:16px">这天移走（无记录）</div>';
+    } catch (err) { el.innerHTML = ''; }
   }
 
   async function ensureSrData(force) {

@@ -72,6 +72,7 @@
       <div class="seg" id="srViewSeg">
         <button type="button" data-srview="danger">危险区</button>
         <button type="button" data-srview="all">全部支压位</button>
+        <button type="button" data-srview="removed">今日移走</button>
         <button type="button" data-srview="history">历史回顾</button>
       </div>
       <div id="srDangerControls">
@@ -99,6 +100,10 @@
         <div class="summary" id="srAllCount"></div>
         <div class="srcards" id="srAllCards"><div class="empty">加载中…</div></div>
       </div>
+      <div id="srRemovedSection" class="hidden">
+        <div class="summary" id="srRemovedMeta">加载中…</div>
+        <div class="srcards" id="srRemovedCards"></div>
+      </div>
       <div id="srHistorySection" class="hidden">
         <div class="seg" id="histTypeSeg">
           <button type="button" data-hist="paper">纸面名单</button>
@@ -113,6 +118,7 @@
         <div class="calgrid" id="calGrid"></div>
         <div class="summary" id="historyMeta"></div>
         <div id="historyLists"></div>
+        <div id="historyRemoved"></div>
         <div class="datanote" id="historyNote"></div>
       </div>
       <div class="srnotes" id="srNotes"></div>
