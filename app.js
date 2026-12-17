@@ -1471,14 +1471,15 @@ if (typeof document !== 'undefined') {
       });
     }
     $('historyNote').textContent = data.excluded_note || data.note || '';
-    renderHistoryRemoved(entry.snapshot_date_a || entry.benchmark_date || histState.date);
+    renderHistoryRemoved(entry.snapshot_date_a || entry.benchmark_date || histState.date, histState.type === 'volume' && srState.market === 'US');
   }
 
 
   /* 今日移走 / 历史移走 (2026-12-17): 读原版站 data/removed.json，
      完好支撑名单被移走的股票和原因，口径与两站一致。 */
-  let srRemovedCache = null;
-  async function loadSrRemoved() {
+  let srRemovedCache = null, srRemovedUsCache = null;
+  async function loadSrRemoved(us) {
+    if (us) { if (!srRemovedUsCache) srRemovedUsCache = await fetchJSON(bust(SR_SITES.orig.base + 'data/removed_us.json'), '美股移走名单'); return srRemovedUsCache; }
     if (!srRemovedCache) srRemovedCache = await fetchJSON(bust(SR_SITES.orig.base + 'data/removed.json'), '移走名单');
     return srRemovedCache;
   }
@@ -1497,18 +1498,27 @@ if (typeof document !== 'undefined') {
       const keys = Object.keys(hist).sort();
       const key = keys[keys.length - 1];
       if (!key) { $('srRemovedMeta').textContent = '还没有移走记录'; return; }
-      $('srRemovedMeta').innerHTML = '<b>' + key + '</b> 从完好支撑名单移走 <b>' + hist[key].removed.length +
+      $('srRemovedMeta').innerHTML = 'A股 <b>' + key + '</b> 从完好支撑名单移走 <b>' + hist[key].removed.length +
         '</b> 只（跟 ' + hist[key].prev_date + ' 名单比）';
       $('srRemovedCards').innerHTML = removedCardsHtml(hist[key].removed);
+      try {
+        const histUs = await loadSrRemoved(true);
+        const keysUs = Object.keys(histUs).sort();
+        const keyUs = keysUs[keysUs.length - 1];
+        if (keyUs) {
+          $('srRemovedUsMeta').innerHTML = '美股 <b>' + keyUs + '</b> 从完好支撑名单移走 <b>' + histUs[keyUs].removed.length + '</b> 只（跟 ' + histUs[keyUs].prev_date + ' 名单比）';
+          $('srRemovedUsCards').innerHTML = removedCardsHtml(histUs[keyUs].removed);
+        } else { $('srRemovedUsMeta').textContent = '美股移走记录从今晚刷新起开始记'; }
+      } catch (err) { $('srRemovedUsMeta').textContent = '美股移走记录从今晚刷新起开始记'; }
     } catch (e) {
       $('srRemovedMeta').textContent = '移走名单取不到，点刷新数据重试';
     }
   }
-  async function renderHistoryRemoved(snapshotDate) {
+  async function renderHistoryRemoved(snapshotDate, us) {
     const el = $('historyRemoved');
     if (!el) return;
     try {
-      const hist = await loadSrRemoved();
+      const hist = await loadSrRemoved(us);
       const e = snapshotDate ? hist[snapshotDate] : null;
       el.innerHTML = e
         ? '<div class="sectitle" style="margin-top:16px">这天从完好支撑移走（' + e.removed.length + ' 只）</div>' + removedCardsHtml(e.removed)
