@@ -1376,15 +1376,10 @@ if (typeof document !== 'undefined') {
     return y + '-' + String(m + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0');
   }
   async function renderHistory() {
+    /* 美股没有纸面名单，自动切到量能名单，别让用户对着空页。 */
+    if (srState.market === 'US' && histState.type === 'paper') histState.type = 'volume';
     document.querySelectorAll('#histTypeSeg button').forEach(b =>
       b.classList.toggle('on', b.getAttribute('data-hist') === histState.type));
-    if (histState.type === 'paper' && srState.market === 'US') {
-      $('calHint').textContent = '纸面名单仅 A 股，美股请看量能名单。';
-      $('calGrid').innerHTML = ''; $('historyMeta').textContent = '';
-      $('historyLists').innerHTML = ''; $('historyNote').textContent = '';
-      $('calMonth').textContent = histState.year + '年' + (histState.month + 1) + '月';
-      return;
-    }
     let data;
     try {
       $('calHint').textContent = histState.data[histKey()] ? '' : '正在加载历史名单……';
