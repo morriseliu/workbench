@@ -1178,9 +1178,12 @@ if (typeof document !== 'undefined') {
     const stale = age > 2;
     el.className = 'banner' + (stale ? ' stale' : '');
     const val = m.validation || {};
+    const ms = m.market_status || {};
     const valText = val.status === 'PASS'
       ? '<span class="ok">校验通过</span>'
-      : '<span class="bad">校验：' + esc(val.status || '未知') + '</span>';
+      : val.status === 'PARTIAL'
+        ? '<span class="bad">' + (ms.A === 'PASS' ? 'A股已更新' : 'A股未更新') + '，' + (ms.US === 'PASS' ? '美股已更新' : '美股未更新') + '</span>'
+        : '<span class="bad">校验：' + esc(val.status || '未知') + '</span>';
     const vol = srCache.vol;
     let volLine = '';
     if (vol) {
