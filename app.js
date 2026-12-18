@@ -1387,6 +1387,7 @@ if (typeof document !== 'undefined') {
     try {
       $('calHint').textContent = histState.data[histKey()] ? '' : '正在加载历史名单……';
       data = await loadHistory();
+      try { await loadSrRemoved(histState.type === 'volume' && srState.market === 'US'); } catch (e) {}
       $('calHint').textContent = '';
     } catch (e) {
       $('calHint').textContent = '历史名单取不到：' + e.message + '，请稍后重试。';
@@ -1401,7 +1402,8 @@ if (typeof document !== 'undefined') {
     const dim = new Date(histState.year, histState.month + 1, 0).getDate();
     for (let d = 1; d <= dim; d++) {
       const ds = histDateStr(histState.year, histState.month, d);
-      const has = !!dates[ds];
+      const remHist = (histState.type === 'volume' && srState.market === 'US') ? srRemovedUsCache : srRemovedCache;
+      const has = !!dates[ds] || !!(remHist && remHist[ds]);
       const cls = 'calday' + (has ? ' has' : ' dim') + (ds === histState.date ? ' sel' : '');
       html += has
         ? '<button type="button" class="' + cls + '" data-date="' + ds + '">' + d + '</button>'
@@ -1427,6 +1429,7 @@ if (typeof document !== 'undefined') {
       $('historyMeta').textContent = '这天没有名单。';
       $('historyLists').innerHTML = '';
       $('historyNote').textContent = data.excluded_note || data.note || '';
+      renderHistoryRemoved(histState.date, histState.type === 'volume' && srState.market === 'US');
       return;
     }
     const p = histState.date.split('-').map(Number);
@@ -1469,7 +1472,8 @@ if (typeof document !== 'undefined') {
       });
     }
     $('historyNote').textContent = data.excluded_note || data.note || '';
-    renderHistoryRemoved(entry.snapshot_date_a || entry.benchmark_date || histState.date, histState.type === 'volume' && srState.market === 'US');
+    const remHist2 = (histState.type === 'volume' && srState.market === 'US') ? srRemovedUsCache : srRemovedCache;
+    renderHistoryRemoved(remHist2 && remHist2[histState.date] ? histState.date : (entry.snapshot_date_a || entry.benchmark_date || histState.date), histState.type === 'volume' && srState.market === 'US');
   }
 
 
