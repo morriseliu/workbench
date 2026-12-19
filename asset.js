@@ -1109,8 +1109,21 @@ async function refreshQuotes(manual){
   try{
   const fr=await fetchRates(); // 汇率失败不阻塞行情：用上次拉到的值继续算，只提示
   let ok=0,fail=0; const fails=[];
-  for(const p of S.positions){
+  /* 只刷新持仓中（qty>0）的标的；已清仓的历史标的不再请求行情。
+     同一标的多笔持仓只请求一次，结果回填到每一笔。 */
+  const openPos=S.positions.filter(p=>(+p.qty||0)>1e-10);
+  const quoteSeen={};
+  for(const p of openPos){
+    const key=p.type+'|'+normSym(p.symbol,p.type)+'|'+(p.type==='crypto'?(p.currency||'USD'):'');
+    if(quoteSeen[key]){
+      const s=quoteSeen[key];
+      p.symbolNorm=s.symbolNorm; p.price=s.price; p.prevClose=s.prevClose;
+      p.quoteDate=s.quoteDate; p.lastPriceUpdate=s.lastPriceUpdate; p.priceError=s.priceError;
+      if(s.ok) ok++; else { fail++; fails.push((p.name||p.symbol)+': '+s.msg); }
+      continue;
+    }
     const r=await updateOne(p);
+    quoteSeen[key]={ok:r.ok,msg:r.msg,symbolNorm:p.symbolNorm,price:p.price,prevClose:p.prevClose,quoteDate:p.quoteDate,lastPriceUpdate:p.lastPriceUpdate,priceError:p.priceError};
     if(r.ok) ok++; else { fail++; fails.push((p.name||p.symbol)+': '+r.msg); }
   }
   const afterQuote=JSON.stringify(S.positions.map(p=>[p.price,p.prevClose,p.quoteDate,p.priceError]))+'|'+JSON.stringify([S.rates.USD,S.rates.HKD]);
@@ -1666,7 +1679,23 @@ async function autoDailyClose(force){
     if(start<addDays(end,-30)) start=addDays(end,-30);
     await fetchRates();
     const bars={};
-    await Promise.all(S.positions.map(async p=>{ try{ bars[p.id]=await fetchBars(p); }catch(e){ bars[p.id]=undefined; } }));
+    /* 只给持仓中、或在重算窗口内持有/成交过的标的拉日K；
+       早已清仓的历史标的不再请求。同一标的只拉一次。 */
+    const needBars=p=>{
+      if((+p.qty||0)>1e-10) return true;
+      ensureTrades(p);
+      if(qtyStart(p,start)>0) return true;
+      return (p.trades||[]).some(t=>{ const d=String(effDateOf(t,p.type)); return d>=start&&d<=end; });
+    };
+    const barsCache={};
+    await Promise.all(S.positions.map(async p=>{
+      if(!needBars(p)){ bars[p.id]=null; return; }
+      const key=p.type+'|'+(p.symbolNorm||normSym(p.symbol,p.type));
+      try{
+        if(!barsCache[key]) barsCache[key]=fetchBars(p);
+        bars[p.id]=await barsCache[key];
+      }catch(e){ bars[p.id]=undefined; }
+    }));
     const failed=S.positions.filter(p=>bars[p.id]===undefined).length;
     let wrote=0;
     for(let T=start; T<=end; T=addDays(T,1)){
@@ -2627,6 +2656,13 @@ async function gfRefreshBody(opts){
     if(manual && !opts.quiet) toast('先记一笔仓位');
     return {ok:false, empty:true};
   }
+  /* 只同步未平仓合约的资金费/行情；已平仓历史仓位不再请求，
+     其已有资金费记录原样保留（见下方 keptClosedRows 合并）。 */
+  const openLegs=gfOpenLegs();
+  if(!openLegs.length){
+    if(manual && !opts.quiet) toast('没有未平仓合约，不用同步');
+    return {ok:true, added:0, missing:0, skipped:true};
+  }
   gfBusy=true;
   const btn=byId('gfRefreshBtn'); if(btn) btn.disabled=true;
   gfStatusText='正在读取公开已结算费率…';
@@ -2636,7 +2672,7 @@ async function gfRefreshBody(opts){
     if(!(S.rates&&S.rates.updatedAt)){ try{ await fetchRates(); }catch(e){} }
     const rateNow=+(S.rates&&S.rates.USDT)||7.15;
     const groups={};
-    legs.forEach(l=>{ (groups[l.contract]=groups[l.contract]||[]).push(l); });
+    openLegs.forEach(l=>{ (groups[l.contract]=groups[l.contract]||[]).push(l); });
     const prevRows=gfRows();
     const historyBy={}, marksBy={}, quantoBy={}, specs={};
     for(const contract of Object.keys(groups)){
@@ -2663,9 +2699,17 @@ async function gfRefreshBody(opts){
       marksBy[contract]=minutes.length?await gfFetchMarks(contract, minutes, session):{};
       quantoBy[contract]=quanto;
     }
-    const assembled=gfAssembleFunding(legs, historyBy, marksBy, quantoBy, rateNow, prevRows);
+    const assembled=gfAssembleFunding(openLegs, historyBy, marksBy, quantoBy, rateNow, prevRows);
+    /* 已平仓仓位的资金费行不重算、不请求，原样保留；其合约规格与缺口提示也保留，
+       除非同一合约还有未平仓仓位（本次已刷新，以新数据为准）。 */
+    const openIds={}; openLegs.forEach(l=>{ openIds[l.id]=1; });
+    const keptClosedRows=prevRows.filter(r=>r&&!openIds[r.legId]&&legs.some(l=>l.id===r.legId));
+    const prevMeta=gfMeta();
+    const fetchedContracts=Object.keys(groups);
+    const keptGaps=(prevMeta.gaps||[]).filter(g=>g&&fetchedContracts.indexOf(g.contract)<0);
+    const mergedSpecs=Object.assign({}, prevMeta.specs||{}, specs);
     const rest=gfEnsure().filter(x=>x&&x.kind!=='row'&&x.kind!=='meta');
-    S.gateFunding=rest.concat(assembled.rows, [{kind:'meta', at:Date.now(), error:'', gaps:assembled.gaps, specs}]);
+    S.gateFunding=rest.concat(keptClosedRows, assembled.rows, [{kind:'meta', at:Date.now(), error:'', gaps:keptGaps.concat(assembled.gaps), specs:mergedSpecs}]);
     gfStatusText='';
     gfAutoErr=''; gfAutoN=0; gfAutoStop=false;
     save('cache'); renderAll();
@@ -2929,11 +2973,13 @@ async function gfPollQuotes(){
   const session={errs:{}};
   const specs=Object.assign({}, (gfMeta().specs)||{});
   let err='';
-  for(const leg of open){
+  /* 只轮询未平仓合约（open 已过滤）；同一合约多笔未平仓只请求一次。 */
+  const pollContracts=Array.from(new Set(open.map(l=>l.contract)));
+  for(const contract of pollContracts){
     try{
-      const spec=await gfLookup(leg.contract);
+      const spec=await gfLookup(contract);
       const upcoming=(spec.funding_rate!=null && spec.funding_rate!=='' && isFinite(+spec.funding_rate))?+spec.funding_rate:null;
-      specs[leg.contract]={name:spec.name, quanto:+spec.quanto_multiplier, mark:+spec.mark_price>0?+spec.mark_price:((specs[leg.contract]||{}).mark||null), upcoming, next:+spec.funding_next_apply>0?+spec.funding_next_apply:null};
+      specs[contract]={name:spec.name, quanto:+spec.quanto_multiplier, mark:+spec.mark_price>0?+spec.mark_price:((specs[contract]||{}).mark||null), upcoming, next:+spec.funding_next_apply>0?+spec.funding_next_apply:null};
     }catch(e){
       err=(e&&e.message)||'行情失败';
       if(e&&e.stop) break;
