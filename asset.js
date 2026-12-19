@@ -3563,6 +3563,30 @@ function histGroups(list){
     return Object.assign(g, {real, buyAmt, realCNY, pct:buyAmt?real/buyAmt*100:null});
   }).sort((a,b)=>b.realCNY-a.realCNY);
 }
+function closedRoundStatsHTML(hist){
+  const rounds=(hist||[]).map(it=>+it.h.realCNY||0);
+  if(!rounds.length) return '';
+  const wins=rounds.filter(v=>v>0), losses=rounds.filter(v=>v<0), flat=rounds.length-wins.length-losses.length;
+  const grossWin=wins.reduce((s,v)=>s+v,0), grossLoss=losses.reduce((s,v)=>s+v,0);
+  const avgWin=wins.length?grossWin/wins.length:null;
+  const avgLoss=losses.length?grossLoss/losses.length:null;
+  const payoff=(avgWin!=null&&avgLoss)?avgWin/Math.abs(avgLoss):null;
+  const total=grossWin+grossLoss;
+  const winRate=wins.length/rounds.length*100;
+  const breakEven=payoff?100/(1+payoff):null;
+  const cell=(label,value,cls)=>`<div><div class="item-meta">${label}</div><div class="item-pnl ${cls||''}">${value}</div></div>`;
+  return `<div class="item">
+    <div class="item-top"><div class="item-name">已平仓统计</div><div class="item-r"><div class="item-pnl ${total>=0?'up':'down'}">${fmtP(total)}</div><div class="item-meta">${rounds.length} 轮 · 赚 ${wins.length} · 亏 ${losses.length}${flat?` · 平 ${flat}`:''}</div></div></div>
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px">
+      ${cell('胜率',fmt(winRate,1)+'%')}
+      ${cell('平均赚',avgWin==null?'--':fmtP(avgWin),'up')}
+      ${cell('平均亏',avgLoss==null?'--':fmtP(avgLoss),'down')}
+      ${cell('盈亏比',payoff==null?'--':fmt(payoff,2))}
+      ${cell('保本胜率',breakEven==null?'--':fmt(breakEven,1)+'%')}
+      ${cell('每轮期望',fmtP(total/rounds.length),total>=0?'up':'down')}
+    </div>
+  </div>`;
+}
 let posView='open';
 function setPosView(v){ posView=v==='done'?'done':'open'; renderInvest(); }
 function renderInvest(){
@@ -3628,7 +3652,7 @@ function renderInvest(){
   const hl=byId('histList');
   if(hl){
     if(!groups.length) hl.innerHTML='<div class="empty">清仓后的股票/基金/加密会出现在这里</div>';
-    else hl.innerHTML=groups.map((g,i)=>{
+    else hl.innerHTML=closedRoundStatsHTML(hist)+groups.map((g,i)=>{
       const open=!!histOpen[i];
       const rounds=g.items.map(({p,h})=>`<div class="item">
         <div class="item-meta">${esc(p.name)} · 买入 ${fmt(h.buyQ,4)} · 均价 ${fmt(h.avgBuy,4)} · ${esc(h.firstBuy||'-')}${h.sellQ?` → 卖出 ${fmt(h.sellQ,4)} · 均价 ${fmt(h.avgSell,4)} · ${esc(h.lastSell||'-')}`:''}</div>
