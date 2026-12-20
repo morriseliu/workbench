@@ -26,7 +26,41 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 
 // ---------- 订单截图 ----------
 const MAX_SHOTS = 3;
+const SHOT_MAX_BYTES = 300 * 1024; /* 新截图压缩上限 300KB；已有截图不动 */
 /** 只保留本工具生成的图片（data:image/...），丢弃其它来源的字符串，避免脏数据进同步 */
+/* data URL 实际字节数（base64 还原后）。 */
+function dataUrlBytes(url) {
+  const str = String(url || '');
+  const i = str.indexOf(',');
+  const b64 = i >= 0 ? str.slice(i + 1) : str;
+  const pad = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
+  return Math.max(0, Math.floor(b64.length * 3 / 4) - pad);
+}
+/* 画布重编码压到 maxBytes 内：先逐档降 JPEG 质量，还超就等比缩尺寸再试，
+   直到达标。只用于新添加的截图。 */
+function encodeCanvasUnderLimit(canvas, maxBytes, createCanvas, startQuality) {
+  const make = createCanvas || (() => document.createElement('canvas'));
+  let qualities = [startQuality || 0.72, 0.62, 0.52, 0.44, 0.36, 0.3]
+    .filter((q, i, arr) => q <= (startQuality || 0.72) && arr.indexOf(q) === i);
+  let cur = canvas, best = null;
+  for (;;) {
+    for (const q of qualities) {
+      const url = cur.toDataURL('image/jpeg', q);
+      if (!best || dataUrlBytes(url) < dataUrlBytes(best)) best = url;
+      if (dataUrlBytes(url) <= maxBytes) return url;
+    }
+    if (Math.max(cur.width, cur.height) <= 96) return best;
+    const next = make();
+    next.width = Math.max(1, Math.round(cur.width * 0.8));
+    next.height = Math.max(1, Math.round(cur.height * 0.8));
+    const c2 = next.getContext('2d');
+    c2.fillStyle = '#fff';
+    c2.fillRect(0, 0, next.width, next.height);
+    c2.drawImage(cur, 0, 0, next.width, next.height);
+    cur = next;
+    qualities = [0.6, 0.5, 0.42, 0.35, 0.3];
+  }
+}
 function sanitizeShots(shots) {
   if (!Array.isArray(shots)) return [];
   return shots.filter(s => typeof s === 'string' && s.startsWith('data:image/')).slice(0, MAX_SHOTS);
@@ -1477,7 +1511,7 @@ function parsePayload(obj) { return parseEnvelope(obj).trades; }
       const c2 = cv.getContext('2d');
       c2.fillStyle = '#fff'; c2.fillRect(0, 0, w, h);
       c2.drawImage(img, 0, 0, w, h);
-      return cv.toDataURL('image/jpeg', SHOT_QUALITY);
+      return encodeCanvasUnderLimit(cv, SHOT_MAX_BYTES, null, SHOT_QUALITY);
     }
     async function fileToShot(file) {
       if (window.createImageBitmap) {
@@ -2103,7 +2137,8 @@ toast('已添加 ' + added.length + ' 笔交易');
       importCSVText, importMT5ReportHTML, exportCSV, buildPayload, parseEnvelope,
       parseMT5Lines, reconcileRows, ocrRowToTrade, groupWordsToLines, decodeBytes,
       computeAccountSummary, normalizeAccount, defaultAccount, sanitizeShots, live,
-      COMMISSION_PER_LOT, MAX_SHOTS, ASSET_TYPES, EMOTIONS
+      COMMISSION_PER_LOT, MAX_SHOTS, ASSET_TYPES, EMOTIONS,
+      SHOT_MAX_BYTES, dataUrlBytes, encodeCanvasUnderLimit
     });
   }
 })();

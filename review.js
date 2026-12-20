@@ -10,6 +10,7 @@
   var MAX_IMAGES = 3;        /* 每条最多 3 张图片 */
   var IMG_MAX_EDGE = 1280;   /* 压缩后最长边 px */
   var IMG_JPEG_QUALITY = 0.7;
+  var IMG_MAX_BYTES = 300 * 1024; /* 新图压缩上限 300KB；已有图片不动 */
   var GIST_FILE = 'cognition-review-data.json';
   var GIST_CHUNK_RE = /^cognition-review-data-(\d+)\.json$/;
   var GIST_MANIFEST_FORMAT = 'cognition-review-chunked-v1';
@@ -45,6 +46,38 @@
     var cur = entryImages({ images: images });
     if (i >= 0 && i < cur.length) cur.splice(i, 1);
     return cur;
+  }
+  /* data URL 实际字节数（base64 还原后）。 */
+  function dataUrlBytes(url) {
+    var i = String(url || '').indexOf(',');
+    var b64 = i >= 0 ? String(url).slice(i + 1) : String(url || '');
+    var pad = b64.slice(-2) === '==' ? 2 : (b64.slice(-1) === '=' ? 1 : 0);
+    return Math.max(0, Math.floor(b64.length * 3 / 4) - pad);
+  }
+  /* 画布重编码压到 maxBytes 内：先逐档降 JPEG 质量，还超就等比缩尺寸再试，
+     直到达标（极小尺寸必然达标）。只用于新添加的图片。 */
+  function encodeCanvasUnderLimit(canvas, maxBytes, createCanvas, startQuality) {
+    var make = createCanvas || function () { return document.createElement('canvas'); };
+    var qualities = [startQuality || IMG_JPEG_QUALITY, 0.6, 0.5, 0.42, 0.35, 0.3]
+      .filter(function (q, i, arr) { return q <= (startQuality || IMG_JPEG_QUALITY) && arr.indexOf(q) === i; });
+    var cur = canvas, best = null;
+    for (;;) {
+      for (var i = 0; i < qualities.length; i++) {
+        var url = cur.toDataURL('image/jpeg', qualities[i]);
+        if (!best || dataUrlBytes(url) < dataUrlBytes(best)) best = url;
+        if (dataUrlBytes(url) <= maxBytes) return url;
+      }
+      if (Math.max(cur.width, cur.height) <= 96) return best;
+      var next = make();
+      next.width = Math.max(1, Math.round(cur.width * 0.8));
+      next.height = Math.max(1, Math.round(cur.height * 0.8));
+      var c2d = next.getContext('2d');
+      c2d.fillStyle = '#fff';
+      c2d.fillRect(0, 0, next.width, next.height);
+      c2d.drawImage(cur, 0, 0, next.width, next.height);
+      cur = next;
+      qualities = [0.6, 0.5, 0.42, 0.35, 0.3];
+    }
   }
   /* 压缩目标尺寸：最长边压到 maxEdge，等比缩放，不放大。 */
   function fitDimensions(w, h, maxEdge) {
@@ -414,7 +447,7 @@
       closeEntry();
     }
 
-    /* 浏览器端压缩：最长边 1280px、JPEG 0.7，返回 base64 data URL（沿用旧应用）。 */
+    /* 浏览器端压缩：最长边 1280px、JPEG 起步 0.7，再压到 ≤300KB，返回 data URL。 */
     function compressImage(file) {
       var source = null, objectUrl = null;
       function cleanup() {
@@ -442,7 +475,7 @@
         c2d.fillStyle = '#fff';
         c2d.fillRect(0, 0, size.width, size.height);
         c2d.drawImage(source, 0, 0, size.width, size.height);
-        return canvas.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
+        return encodeCanvasUnderLimit(canvas, IMG_MAX_BYTES, null, IMG_JPEG_QUALITY);
       }).then(function (url) { cleanup(); return url; }, function (err) { cleanup(); throw err; });
     }
 
@@ -598,6 +631,7 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = Object.assign({}, api, {
       INBOX_ID: INBOX_ID, MAX_IMAGES: MAX_IMAGES, IMG_MAX_EDGE: IMG_MAX_EDGE, IMG_JPEG_QUALITY: IMG_JPEG_QUALITY,
+      IMG_MAX_BYTES: IMG_MAX_BYTES, dataUrlBytes: dataUrlBytes, encodeCanvasUnderLimit: encodeCanvasUnderLimit,
       livePartitions: livePartitions, liveEntries: liveEntries, searchEntries: searchEntries,
       entryImages: entryImages, addImages: addImages, removeImageAt: removeImageAt,
       fitDimensions: fitDimensions, mergeData: mergeData, isValidShape: isValidShape

@@ -1,6 +1,8 @@
 'use strict';
 /* 个人工作台 — 外壳 + 支压二合一（一期）。资产/交易/复盘模块后续搬入，先外链旧站。
-   数据存本机 IndexedDB + 用户自己的私有 Gist；Gist ID / token 只存在浏览器 localStorage。
+   数据存本机 IndexedDB；同步双通道：配置了 Cloudflare R2 时 R2 为主、Gist 备份双写，
+   未配置 R2 时与原来完全一致（只走 Gist）。Gist ID / token / R2 密钥只存在浏览器
+   localStorage，绝不进同步数据本身。
    支压数据直接取两站公开快照（只画区，无评分无信号，口径与两站一致）。 */
 const LS_DATA = 'workbench-data-v1';
 const LS_SETTINGS = 'workbench-settings-v1';
@@ -416,6 +418,529 @@ async function testConnection(fetchFn, gistId, token, timeoutMs) {
   return [step1, step2, tokenPart, gistPart].join(' · ');
 }
 
+/* ---- Cloudflare R2 同步通道（S3 兼容 API，浏览器直连，SigV4 签名） ----
+   对象布局：workbench/state.json 为正本；workbench/backups/state-prev.json
+   是上一次被覆盖前的远端正本（滚动一份）；冲突备份
+   workbench/backups/conflict-<模块>-<时间戳>-<哈希>.json（同内容同名，重复同步不堆积）。
+   密钥只从设置（localStorage）传入，绝不写进 state。 */
+const R2_STATE_KEY = 'workbench/state.json';
+const R2_PREV_KEY = 'workbench/backups/state-prev.json';
+const R2_CONFLICT_PREFIX = 'workbench/backups/conflict-';
+
+/* R2 字段清洗：粘贴常带空格/换行/全角/零宽字符，全部去掉；其余字符原样保留
+   （Secret 不做字符集过滤，填错了由签名错误明确报出来，不静默改密钥）。 */
+function cleanR2Field(v) {
+  return toHalfWidth(String(v || '')).replace(/[\s\u200B-\u200D\uFEFF]/g, '');
+}
+function cleanR2Config(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  return {
+    accountId: cleanR2Field(r.accountId).toLowerCase(),
+    bucket: cleanR2Field(r.bucket).toLowerCase(),
+    accessKeyId: cleanR2Field(r.accessKeyId),
+    secretAccessKey: cleanR2Field(r.secretAccessKey)
+  };
+}
+const R2_FIELD_LABELS = { accountId: 'Account ID', bucket: 'Bucket 名', accessKeyId: 'Access Key ID', secretAccessKey: 'Secret Access Key' };
+function r2MissingFields(cfg) {
+  const c = cleanR2Config(cfg);
+  return Object.keys(R2_FIELD_LABELS).filter(k => !c[k]);
+}
+function isR2Configured(cfg) { return r2MissingFields(cfg).length === 0; }
+
+/* 数据体积：当前状态 JSON 的 UTF-8 字节数、MB、按 Gist 分片上限切的片数。
+   设置页与顶栏状态都显示这个口径。 */
+function utf8ByteLength(text) {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(text).length;
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.codePointAt(i);
+    if (cp > 0xFFFF) i++;
+    n += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+function stateSizeInfo(state) {
+  const text = JSON.stringify(state || emptyState());
+  const bytes = utf8ByteLength(text);
+  return { bytes, mb: bytes / 1048576, chunks: splitTextByBytes(text, GIST_CHUNK_MAX_BYTES).length };
+}
+function formatStateSize(info) {
+  const size = info.bytes < 10240
+    ? Math.max(1, Math.round(info.bytes / 1024)) + ' KB'
+    : info.mb.toFixed(2) + ' MB';
+  return '数据 ' + size + ' · Gist 分片 ' + info.chunks + ' 片';
+}
+
+/* ---- SigV4 签名（WebCrypto；Node 测试注入同一套 crypto.subtle） ---- */
+function awsUriEncode(s) {
+  return encodeURIComponent(String(s)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+function bytesToHex(buf) {
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function subtleOf(opts) {
+  const subtle = (opts && opts.subtle) ||
+    (typeof crypto !== 'undefined' && crypto.subtle) || null;
+  if (!subtle) {
+    const err = new Error('R2 签名失败（配置）：浏览器不支持 WebCrypto，请用 HTTPS 打开工作台');
+    err.kind = 'config'; err.retryable = false;
+    throw err;
+  }
+  return subtle;
+}
+async function sha256Hex(subtle, text) {
+  return bytesToHex(await subtle.digest('SHA-256', new TextEncoder().encode(text)));
+}
+async function hmacBytes(subtle, key, text) {
+  const keyBytes = typeof key === 'string' ? new TextEncoder().encode(key) : new Uint8Array(key);
+  const k = await subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return subtle.sign('HMAC', k, new TextEncoder().encode(text));
+}
+/* 通用 SigV4：返回要带的请求头（不含 host，浏览器自动带且与签名 host 一致）。 */
+async function sigv4Headers(o) {
+  const subtle = subtleOf(o);
+  const date = o.date || new Date();
+  const amzDate = date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const region = o.region || 'auto', service = o.service || 's3';
+  const payloadHash = await sha256Hex(subtle, o.body || '');
+  const headers = { host: o.host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate };
+  if (o.contentType) headers['content-type'] = o.contentType;
+  const signedNames = Object.keys(headers).sort();
+  const canonicalHeaders = signedNames.map(k => k + ':' + String(headers[k]).trim() + '\n').join('');
+  const canonicalQuery = Object.keys(o.query || {}).sort()
+    .map(k => awsUriEncode(k) + '=' + awsUriEncode(o.query[k])).join('&');
+  const canonicalRequest = [o.method, o.canonicalUri, canonicalQuery,
+    canonicalHeaders, signedNames.join(';'), payloadHash].join('\n');
+  const scope = dateStamp + '/' + region + '/' + service + '/aws4_request';
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope,
+    await sha256Hex(subtle, canonicalRequest)].join('\n');
+  let k = await hmacBytes(subtle, 'AWS4' + o.secretAccessKey, dateStamp);
+  k = await hmacBytes(subtle, k, region);
+  k = await hmacBytes(subtle, k, service);
+  k = await hmacBytes(subtle, k, 'aws4_request');
+  const signature = bytesToHex(await hmacBytes(subtle, k, stringToSign));
+  const out = {
+    'Authorization': 'AWS4-HMAC-SHA256 Credential=' + o.accessKeyId + '/' + scope +
+      ', SignedHeaders=' + signedNames.join(';') + ', Signature=' + signature,
+    'x-amz-content-sha256': payloadHash,
+    'x-amz-date': amzDate
+  };
+  if (o.contentType) out['Content-Type'] = o.contentType;
+  return out;
+}
+function r2Host(cfg) { return cleanR2Config(cfg).accountId + '.r2.cloudflarestorage.com'; }
+function r2CanonicalUri(cfg, key) {
+  const c = cleanR2Config(cfg);
+  return '/' + [c.bucket].concat(String(key).split('/')).map(awsUriEncode).join('/');
+}
+function r2ObjectUrl(cfg, key) { return 'https://' + r2Host(cfg) + r2CanonicalUri(cfg, key); }
+
+/* R2 错误分步标注：签名 / 权限 / 配置（bucket）/ 网络·CORS / 服务端分开报，
+   不笼统说「同步失败」。kind 决定是否自动重试（签名/权限/配置重试没用）。 */
+function parseS3Error(text) {
+  const t = String(text || '');
+  const code = (t.match(/<Code>([^<]+)<\/Code>/) || [])[1] || '';
+  const message = (t.match(/<Message>([^<]+)<\/Message>/) || [])[1] || '';
+  return { code, message };
+}
+function r2HttpError(step, status, bodyText) {
+  const { code } = parseS3Error(bodyText);
+  let kind = 'http', retryable = false, hint = '';
+  if (code === 'SignatureDoesNotMatch') {
+    kind = 'signature';
+    hint = '签名对不上：Secret Access Key 没粘全或粘错了，重新粘贴一遍';
+  } else if (code === 'RequestTimeTooSkewed' || code === 'RequestExpired') {
+    kind = 'signature';
+    hint = '签名时间对不上：这台设备的系统时间不准，先校准时间';
+  } else if (code === 'InvalidAccessKeyId' || code === 'AccessDenied' || code === 'Unauthorized') {
+    kind = 'permission';
+    hint = '权限不够：检查 Access Key ID 是否填错、R2 token 权限是否选 Object Read & Write 且范围包含这个 bucket';
+  } else if (code === 'NoSuchBucket') {
+    kind = 'bucket';
+    hint = 'bucket 不存在：检查 Bucket 名和 Account ID 是否填对、bucket 是否已在后台建好';
+  } else if (code === 'NoSuchKey') {
+    kind = 'notfound'; hint = '对象不存在';
+  } else if (status === 403) {
+    kind = 'permission';
+    hint = '被拒绝：多半是 Access Key / Secret 填错，或 token 权限范围没包含这个 bucket';
+  } else if (status === 404) {
+    kind = 'bucket';
+    hint = '找不到：检查 Bucket 名和 Account ID';
+  } else if (status === 301 || status === 307 || status === 308) {
+    kind = 'bucket';
+    hint = 'bucket 区域对不上：建 bucket 时选默认 jurisdiction，不要选 EU 等区域';
+  } else if (status === 429 || status >= 500) {
+    kind = 'server'; retryable = true; hint = 'R2 服务端异常，稍后自动重试';
+  }
+  const err = new Error(step + '失败（' +
+    ({ signature: '签名', permission: '权限', bucket: '配置', notfound: '不存在', server: '服务端', http: 'HTTP' })[kind] +
+    '）：HTTP ' + status + (code ? ' ' + code : '') + (hint ? '，' + hint : ''));
+  err.kind = kind; err.retryable = retryable; err.status = status; err.code = code; err.step = step;
+  return err;
+}
+/* 一次 R2 请求：每次尝试重新签名（时间戳不能过期复用）。
+   网络层 TypeError 在浏览器里分不清是真断网还是 CORS 拦截，明确这样报。 */
+async function r2Request(fetchFn, cfg, method, key, body, step, opts) {
+  const o = opts || {};
+  const c = cleanR2Config(cfg);
+  const missing = r2MissingFields(c);
+  if (missing.length) {
+    const err = new Error(step + '失败（配置）：R2 配置不完整，缺 ' +
+      missing.map(k => R2_FIELD_LABELS[k]).join('、'));
+    err.kind = 'config'; err.retryable = false; err.step = step;
+    throw err;
+  }
+  const contentType = body != null ? (o.contentType || 'application/json') : null;
+  const attempt = async () => {
+    const headers = await sigv4Headers({
+      method, host: r2Host(c), canonicalUri: r2CanonicalUri(c, key),
+      body: body || '', contentType,
+      accessKeyId: c.accessKeyId, secretAccessKey: c.secretAccessKey,
+      date: o.now ? o.now() : new Date(), subtle: o.subtle
+    });
+    return fetchWithTimeout(fetchFn, r2ObjectUrl(c, key), {
+      method, headers, body: method === 'GET' || method === 'HEAD' ? undefined : body,
+      cache: 'no-store'
+    }, o.timeoutMs || 30000);
+  };
+  try {
+    if (o.noRetry) return await attempt();
+    return await fetchWithRetry(attempt, r2ObjectUrl(c, key), {}, o.sleepFn, step);
+  } catch (e) {
+    if (e && (e.kind === 'network' || isNetworkError(e))) {
+      const err = new Error(step + '失败（网络/CORS）：连不上 R2。先查网络；网络正常的话，' +
+        '多半是 bucket 还没配 CORS，或 Account ID 填错（浏览器拦截时不给具体原因）');
+      err.kind = 'network'; err.retryable = true; err.step = step;
+      throw err;
+    }
+    if (e && (e.kind === 'timeout' || e.name === 'TimeoutError')) {
+      const err = new Error(step + '失败（网络）：请求 R2 超时，检查网络后重试');
+      err.kind = 'timeout'; err.retryable = true; err.step = step;
+      throw err;
+    }
+    throw e;
+  }
+}
+async function r2GetObject(fetchFn, cfg, key, step, opts) {
+  const r = await r2Request(fetchFn, cfg, 'GET', key, null, step || 'R2 读取远端', opts);
+  if (r.ok) return r.text();
+  const text = await r.text().catch(() => '');
+  if (r.status === 404 && parseS3Error(text).code === 'NoSuchKey') return null;
+  throw r2HttpError(step || 'R2 读取远端', r.status, text);
+}
+async function r2HeadObject(fetchFn, cfg, key, step, opts) {
+  const r = await r2Request(fetchFn, cfg, 'HEAD', key, null, step || 'R2 检查远端', opts);
+  if (r.ok) {
+    return { exists: true,
+      etag: r.headers && r.headers.get ? r.headers.get('etag') : null,
+      contentLength: r.headers && r.headers.get ? r.headers.get('content-length') : null };
+  }
+  if (r.status === 404) return { exists: false }; /* HEAD 无错误体，bucket/key 哪样缺分不清，调用方再 GET 分辨 */
+  const text = r.text ? await r.text().catch(() => '') : '';
+  throw r2HttpError(step || 'R2 检查远端', r.status, text);
+}
+async function r2PutObject(fetchFn, cfg, key, body, step, opts) {
+  const r = await r2Request(fetchFn, cfg, 'PUT', key, body, step || 'R2 写入远端',
+    Object.assign({ timeoutMs: 60000 }, opts || {}));
+  if (!r.ok) throw r2HttpError(step || 'R2 写入远端', r.status, await r.text().catch(() => ''));
+  return { etag: r.headers && r.headers.get ? r.headers.get('etag') : null };
+}
+/* 读 R2 正本：没有对象返回 null（首次同步）；损坏直接抛错中止，
+   调用方绝不拿本地数据去覆盖一个读不懂的远端。 */
+async function r2ReadState(fetchFn, cfg, opts) {
+  const text = await r2GetObject(fetchFn, cfg, R2_STATE_KEY, 'R2 读取远端', opts);
+  if (text === null) return null;
+  let state;
+  try { state = JSON.parse(text); } catch (e) {
+    const err = new Error('R2 读取远端失败（数据损坏）：远端 state.json 不是合法 JSON，已中止同步，不会覆盖');
+    err.kind = 'corrupt'; err.retryable = false; throw err;
+  }
+  if (!isValidStateShape(state)) {
+    const err = new Error('R2 读取远端失败（数据损坏）：远端数据形状不对，已中止同步，不会覆盖');
+    err.kind = 'corrupt'; err.retryable = false; throw err;
+  }
+  return state;
+}
+function conflictBackupKey(c) {
+  const loserAt = c.loser && typeof c.loser.updatedAt === 'number' ? c.loser.updatedAt : 0;
+  return R2_CONFLICT_PREFIX + c.module + '-' + loserAt + '-' +
+    fnv1a(moduleContentKey(c.loser)) + '.json';
+}
+/* 写 R2 正本：先存备份（被覆盖的旧正本 + 冲突落败份），再写正本，最后回读校验。
+   备份写失败就中止，绝不在没有退路时覆盖。 */
+async function r2WriteState(fetchFn, cfg, state, opts) {
+  const o = opts || {};
+  if (o.prevRemote && JSON.stringify(o.prevRemote) !== JSON.stringify(state)) {
+    await r2PutObject(fetchFn, cfg, R2_PREV_KEY, JSON.stringify(o.prevRemote),
+      'R2 写入同步前备份', o);
+  }
+  for (const c of o.conflicts || []) {
+    await r2PutObject(fetchFn, cfg, conflictBackupKey(c),
+      JSON.stringify({ module: c.module, kept: c.kept, at: Date.now(), data: c.loser }),
+      'R2 写入冲突备份', o);
+  }
+  await r2PutObject(fetchFn, cfg, R2_STATE_KEY, JSON.stringify(state), 'R2 写入远端', o);
+  const after = await r2ReadState(fetchFn, cfg, o);
+  for (const k of MODULE_KEYS) {
+    const a = state.modules[k], b = after && after.modules ? after.modules[k] : null;
+    if (moduleContentKey(a) !== moduleContentKey(b) ||
+        ((a && a.updatedAt) || 0) !== ((b && b.updatedAt) || 0)) {
+      const err = new Error('R2 回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
+      err.kind = 'verify'; err.retryable = true; throw err;
+    }
+  }
+  return true;
+}
+/* 测试 R2 连接：HEAD 探活，404 再 GET 分辨 bucket 不存在还是还没数据。单次不重试。 */
+async function testR2Connection(fetchFn, cfg, opts) {
+  const c = cleanR2Config(cfg);
+  const missing = r2MissingFields(c);
+  if (missing.length) return 'R2 配置不完整（缺 ' + missing.map(k => R2_FIELD_LABELS[k]).join('、') + '）';
+  const o = Object.assign({ noRetry: true, timeoutMs: 10000 }, opts || {});
+  try {
+    const head = await r2HeadObject(fetchFn, c, R2_STATE_KEY, 'R2 测试连接', o);
+    if (head.exists) return 'R2 连接通 · bucket 可达 · 已有同步数据';
+    const text = await r2GetObject(fetchFn, c, R2_STATE_KEY, 'R2 测试连接', o);
+    return text === null
+      ? 'R2 连接通 · bucket 可达 · 还没有同步数据，首次同步会创建'
+      : 'R2 连接通 · bucket 可达 · 已有同步数据';
+  } catch (e) {
+    return (e && e.message) || String(e);
+  }
+}
+
+/* ---- 双通道同步（R2 为主、Gist 备份） ----
+   铁律与单通道一致：缓存保存不上传（只看 updatedAt 是否真实变化）、
+   空不覆盖非空、同步前备份、冲突备份、回读校验、错误标步骤。
+   双通道新增铁律：任一已配置通道读/写失败，本轮不推进同步基准 base——
+   否则失败通道里那份旧数据下轮会被误判成「远端改过」反盖新数据。
+   读失败的通道本轮绝不写入（不知道里面有什么，不能盲写覆盖）。 */
+
+/* Gist 通道：读写逻辑与原 gistSync 完全同一套（分片、拆批、回读校验），
+   抽成通道供双写复用；legacyContext 给浏览器端做旧文件导入。 */
+function createGistChannel(fetchFn, gistId, token, opts) {
+  const o = opts || {};
+  const id = cleanGistId(gistId), tk = cleanCredential(token);
+  const headers = { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/vnd.github+json' };
+  const doFetch = (url, fetchOpts, step, timeoutMs) =>
+    fetchWithRetry((u, oo) => fetchWithTimeout(fetchFn, u, oo, timeoutMs || 30000),
+      url, fetchOpts, o.sleepFn, step);
+  /* raw_url 不带 Authorization（带了触发跨域预检直接 TypeError），与原逻辑一致。 */
+  const fetchRawText = async url => {
+    const r = await doFetch(url, { cache: 'no-store' }, '读取远端分片');
+    if (!r.ok) throw httpSyncError('读取远端分片', r.status, r.headers);
+    return r.text();
+  };
+  let gist = null;
+  return {
+    name: 'Gist',
+    legacyContext: () => gist ? { gist, fetchRawText } : null,
+    async read() {
+      const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(id),
+        { headers }, 'Gist 读取远端');
+      if (!r.ok) throw httpSyncError('Gist 读取远端', r.status, r.headers);
+      gist = await r.json();
+      return readGistState(gist, fetchRawText);
+    },
+    async write(state, ctx) {
+      const conflicts = (ctx && ctx.conflicts) || [];
+      const payload = buildGistWritePayload(state,
+        Object.keys((gist && gist.files) || {}), (gist && gist.files) || {});
+      for (const c of conflicts) {
+        const loserAt = c.loser && typeof c.loser.updatedAt === 'number' ? c.loser.updatedAt : 0;
+        payload.files['workbench-conflict-' + c.module + '-' + loserAt + '-' +
+          fnv1a(moduleContentKey(c.loser)) + '.json'] =
+          { content: JSON.stringify({ module: c.module, kept: c.kept, at: Date.now(), data: c.loser }) };
+      }
+      if (!Object.keys(payload.files).length) return true;
+      const patchOnce = async files => {
+        const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(id), {
+          method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files })
+        }, 'Gist 写入远端', 60000);
+        if (!w.ok) throw httpSyncError('Gist 写入远端', w.status, w.headers);
+      };
+      try {
+        await patchOnce(payload.files);
+      } catch (e) {
+        if (!e || (e.kind !== 'network' && e.kind !== 'timeout')) throw e;
+        const batches = splitWriteBatches(payload.files);
+        if (batches.length <= 1) throw e;
+        for (const b of batches) await patchOnce(b);
+      }
+      const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(id),
+        { headers }, 'Gist 回读校验');
+      if (!vr.ok) throw httpSyncError('Gist 回读校验', vr.status, vr.headers);
+      const remoteAfter = await readGistState(await vr.json(), fetchRawText);
+      for (const k of MODULE_KEYS) {
+        const a = state.modules[k], b = remoteAfter && remoteAfter.modules ? remoteAfter.modules[k] : null;
+        if (moduleContentKey(a) !== moduleContentKey(b)) {
+          const err = new Error('Gist 回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
+          err.kind = 'verify'; err.retryable = true; throw err;
+        }
+      }
+      return true;
+    }
+  };
+}
+function createR2Channel(fetchFn, cfg, opts) {
+  return {
+    name: 'R2',
+    read: () => r2ReadState(fetchFn, cfg, opts),
+    write: (state, ctx) => r2WriteState(fetchFn, cfg, state,
+      Object.assign({}, opts || {}, { prevRemote: ctx && ctx.prevRemote, conflicts: (ctx && ctx.conflicts) || [] }))
+  };
+}
+
+/* 双远端合并：先用 planSync 合并两份远端（R2 作「本机」侧、Gist 作远端侧，
+   同一 base），再 planSync 本机与合并后的远端。两边都改过同一模块时
+   冲突在任一步都会被检出、落败份进备份，不静默覆盖。
+   primary/backup 传 undefined = 该通道读失败（未知，不参与合并也不写入）；
+   传 null = 通道可达但还没有数据。 */
+function mergeDualRemotes(local, primary, backup, base) {
+  if (primary === undefined && backup === undefined) return null;
+  if (primary === undefined || backup === undefined) {
+    const plan = planSync(local, primary === undefined ? backup : primary, base);
+    return { state: plan.state, pulled: plan.pulled, pushed: plan.pushed,
+      conflicts: plan.conflicts, recovered: plan.recovered || [] };
+  }
+  if (!primary || !backup) {
+    const plan = planSync(local, primary || backup || null, base);
+    return { state: plan.state, pulled: plan.pulled, pushed: plan.pushed,
+      conflicts: plan.conflicts, recovered: plan.recovered || [] };
+  }
+  const remotePlan = planSync(primary, backup, base);
+  const plan = planSync(local, remotePlan.state, base);
+  const seen = new Set(), conflicts = [];
+  for (const c of remotePlan.conflicts.concat(plan.conflicts)) {
+    const key = c.module + '|' + fnv1a(moduleContentKey(c.loser));
+    if (seen.has(key)) continue;
+    seen.add(key); conflicts.push(c);
+  }
+  const union = (a, b) => Array.from(new Set([].concat(a || [], b || [])));
+  return { state: plan.state, pulled: plan.pulled, pushed: plan.pushed,
+    conflicts, recovered: union(remotePlan.recovered, plan.recovered) };
+}
+
+/* 某通道是否需要写入合并结果：远端还没有数据要种下；模块 updatedAt
+   与远端不同（真实编辑/从另一通道拉到的新版/空壳恢复）要写；
+   仅缓存内容不同（updatedAt 相同）不写——缓存保存不上传。
+   冲突/旧数据导入的模块强制写（同时间戳不同内容也要落盘+存备份）。 */
+function channelNeedsWrite(merged, remote, forceModules) {
+  if (!remote) return true;
+  const force = new Set(forceModules || []);
+  const keys = new Set([...MODULE_KEYS,
+    ...Object.keys((merged && merged.modules) || {}),
+    ...Object.keys((remote && remote.modules) || {})]);
+  for (const k of keys) {
+    const L = merged && merged.modules ? merged.modules[k] : null;
+    const R = remote && remote.modules ? remote.modules[k] : null;
+    if (!L && !R) continue;
+    if (!R) { if (!moduleIsEmpty(k, L) || (L.updatedAt || 0) > 0) return true; continue; }
+    if (!L) continue; /* 合并结果不会丢掉远端模块，planSync 取并集 */
+    if (moduleContentKey(L) === moduleContentKey(R)) continue;
+    if ((L.updatedAt || 0) !== (R.updatedAt || 0)) return true;
+    if (force.has(k)) return true;
+  }
+  return false;
+}
+
+/* 双通道同步编排（浏览器与模拟测试共用同一份逻辑）。
+   deps: { local, base, channels:[{name,read,write}], setLocal(state),
+     persist():Promise<bool>, savePreSyncBackup(local), saveConflictBackups(conflicts),
+     afterMerge(state):Promise<importedModules[]> }
+   返回 { status:'ok'|'partial'|'failed', baseAdvance, retryable, state,
+     pulled, pushed, conflicts, recovered, imported, channels:[{name,readOk,writeOk,skipped,error}] } */
+async function runDualSync(deps) {
+  const channels = deps.channels || [];
+  const reads = await Promise.all(channels.map(async ch => {
+    try { return { ch, ok: true, remote: await ch.read(), error: null }; }
+    catch (e) { return { ch, ok: false, remote: undefined, error: e }; }
+  }));
+  const results = reads.map(r => ({ name: r.ch.name, readOk: r.ok,
+    writeOk: false, skipped: false, error: r.error || null }));
+  if (!reads.some(r => r.ok)) {
+    return { status: 'failed', baseAdvance: false,
+      retryable: reads.some(r => !r.error || r.error.retryable !== false),
+      state: deps.local, pulled: [], pushed: [], conflicts: [], recovered: [],
+      imported: [], channels: results };
+  }
+  if (deps.savePreSyncBackup) deps.savePreSyncBackup(deps.local);
+  const primary = reads[0] ? (reads[0].ok ? reads[0].remote : undefined) : undefined;
+  const backup = reads[1] ? (reads[1].ok ? reads[1].remote : undefined) : undefined;
+  const merged = mergeDualRemotes(deps.local, primary, backup, deps.base || null);
+  const state = merged.state;
+  if (deps.setLocal) deps.setLocal(state);
+  let imported = [];
+  if (deps.afterMerge) {
+    try { imported = await deps.afterMerge(state) || []; } catch (e) { imported = []; }
+  }
+  if (deps.saveConflictBackups) deps.saveConflictBackups(merged.conflicts);
+  let persistOk = true;
+  if (deps.persist) {
+    try { persistOk = await deps.persist() !== false; } catch (e) { persistOk = false; }
+  }
+  const forceModules = merged.conflicts.map(c => c.module).concat(imported);
+  await Promise.all(reads.map(async (r, i) => {
+    if (!r.ok) return; /* 读失败的通道绝不盲写 */
+    const need = merged.conflicts.length > 0 ||
+      channelNeedsWrite(state, r.remote, forceModules);
+    if (!need) { results[i].writeOk = true; results[i].skipped = true; return; }
+    try {
+      await r.ch.write(state, { conflicts: merged.conflicts, prevRemote: r.remote, imported });
+      results[i].writeOk = true;
+    } catch (e) {
+      results[i].error = e;
+    }
+  }));
+  const allOk = persistOk && results.every(r => r.readOk && r.writeOk);
+  const anyOk = results.some(r => r.readOk && r.writeOk);
+  return { status: allOk ? 'ok' : (anyOk ? 'partial' : 'failed'),
+    baseAdvance: allOk, persistOk,
+    retryable: results.some(r => r.error && r.error.retryable !== false) || !persistOk,
+    state, pulled: merged.pulled, pushed: merged.pushed,
+    conflicts: merged.conflicts, recovered: merged.recovered,
+    imported, channels: results };
+}
+
+/* 双通道结果文案：成功/部分成功/失败都标明每个通道到哪一步。 */
+function formatDualSyncMessage(result, opts) {
+  const o = opts || {};
+  const time = o.time || new Date().toLocaleTimeString();
+  const label = o.label || (k => k);
+  const names = result.channels.map(c => c.name).join(' + ');
+  const errOf = c => (c.error && c.error.message) || String(c.error || '未知错误');
+  if (result.status === 'ok') {
+    let msg;
+    if (result.conflicts.length) {
+      msg = '同步冲突：' + result.conflicts.map(c => label(c.module)).join('、') +
+        '两边都改过，已保留较新一份，另一份已备份（' + names + '）';
+    } else if (result.recovered && result.recovered.length) {
+      msg = '已阻止空数据覆盖，' + result.recovered.map(label).join('、') + '数据已保留/恢复（' + names + '）';
+    } else if (result.pulled.length && result.channels.some(c => c.writeOk && !c.skipped)) {
+      msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）并双写（' + names + '）';
+    } else if (result.pulled.length) {
+      msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）（' + names + '）';
+    } else if (result.channels.some(c => c.writeOk && !c.skipped)) {
+      msg = '已双写同步（' + names + '）';
+    } else {
+      msg = '已同步，无变化（' + names + '）';
+    }
+    return msg + ' · ' + time;
+  }
+  const okNames = result.channels.filter(c => c.readOk && c.writeOk).map(c => c.name);
+  const bad = result.channels.filter(c => !(c.readOk && c.writeOk));
+  const badText = bad.map(c => c.name + '：' + errOf(c)).join('；');
+  const persistText = result.persistOk === false ? '；本机保存失败' : '';
+  if (result.status === 'partial') {
+    return '部分同步成功：' + okNames.join('、') + ' 已同步，' + badText + persistText +
+      ' · 数据未丢' + (o.retryText || '') + ' · ' + (o.lastSyncText || '');
+  }
+  return '同步失败：' + badText + persistText + ' · ' + (o.lastSyncText || '') + (o.retryText || '');
+}
+
 /* ---- 支压口径（与两站一致，只展示事实） ----
    危险距离：支撑 ≤1%，压力 ≤3%（2026-12-12 定，只改支撑）。
    完好支撑 = 危险区里没有翻转区；翻转支撑 = 含有已托住的翻转区。
@@ -519,7 +1044,12 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, moduleIsEmpty, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, splitWriteBatches, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, moduleIsEmpty, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, splitWriteBatches, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween,
+    R2_STATE_KEY, R2_PREV_KEY, cleanR2Config, r2MissingFields, isR2Configured, R2_FIELD_LABELS,
+    stateSizeInfo, formatStateSize, sigv4Headers, r2ObjectUrl, parseS3Error, r2HttpError,
+    r2Request, r2GetObject, r2HeadObject, r2PutObject, r2ReadState, r2WriteState,
+    testR2Connection, conflictBackupKey, createGistChannel, createR2Channel,
+    mergeDualRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage };
 }
 
 if (typeof document !== 'undefined') {
@@ -580,9 +1110,14 @@ if (typeof document !== 'undefined') {
     lsBackupCorrupt: v => localStorage.setItem(LS_DATA + '-corrupt', v)
   });
   const limitTag = () => store.getMode() === 'ls' ? ' · 本机存储受限' : '';
+  let lastSizeRenderAt = 0;
   async function persist() {
-    try { await store.persistState(state); return true; }
-    catch (e) { setStatus('本机保存失败'); return false; }
+    try {
+      await store.persistState(state);
+      /* 数据体积显示跟随保存刷新（节流，行情缓存保存频繁时不反复算体积） */
+      if (Date.now() - lastSizeRenderAt > 3000) renderSyncState();
+      return true;
+    } catch (e) { setStatus('本机保存失败'); return false; }
   }
   function prefs() { return state.modules.workbench.prefs; }
   async function savePrefs(patch) {
@@ -593,10 +1128,15 @@ if (typeof document !== 'undefined') {
     scheduleSync();
   }
 
+  /* 设置只存本机 localStorage：Gist ID/token 与 R2 四字段同存一份，
+     旧设置没有 r2 字段时按未配置处理，行为与原来一致。 */
   function settings() {
     let s = {};
     try { s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { s = {}; }
-    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token) };
+    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token), r2: cleanR2Config(s.r2) };
+  }
+  function hasSyncConfig(s) {
+    return isR2Configured(s.r2) || !!(s.gistId && s.token);
   }
   /* 状态同时写顶栏和设置弹窗内的状态行：弹窗打开时顶栏被盖住，
      同步进度/结果/失败原因必须在弹窗里看得见，不能点了像没反应。 */
@@ -605,7 +1145,8 @@ if (typeof document !== 'undefined') {
     const el = $('syncResult');
     if (el) el.textContent = msg || '';
     const btn = $('btnRetrySync');
-    if (btn) btn.classList.toggle('hidden', !(msg && msg.indexOf('同步失败') === 0));
+    if (btn) btn.classList.toggle('hidden',
+      !(msg && (msg.indexOf('同步失败') === 0 || msg.indexOf('部分同步成功') === 0)));
   }
   function lastSyncText() {
     const t = syncMeta().lastSyncAt;
@@ -616,12 +1157,21 @@ if (typeof document !== 'undefined') {
     return (e && e.message) || String(e || '未知错误');
   }
   function renderSyncState() {
+    lastSizeRenderAt = Date.now();
     const s = settings();
-    const html = s.gistId && s.token
-      ? '<span class="dot"></span>同步已配置'
-      : '<span class="dot off"></span>未配置同步';
+    const r2ok = isR2Configured(s.r2);
+    const r2partial = !r2ok && r2MissingFields(s.r2).length < 4;
+    const gistok = !!(s.gistId && s.token);
+    let label;
+    if (r2ok && gistok) label = '<span class="dot"></span>R2 主 · Gist 备份';
+    else if (r2ok) label = '<span class="dot"></span>R2 同步';
+    else if (gistok) label = '<span class="dot"></span>同步已配置' + (r2partial ? ' · R2 配置不完整' : '');
+    else label = '<span class="dot off"></span>未配置同步' + (r2partial ? ' · R2 配置不完整' : '');
+    const html = label + ' · ' + formatStateSize(stateSizeInfo(state));
     $('syncState').innerHTML = html;
     $('syncStateSide').innerHTML = html;
+    const ds = $('dataSize');
+    if (ds) ds.textContent = '当前' + formatStateSize(stateSizeInfo(state));
   }
 
   /* ---- 导航与视图 ---- */
@@ -839,8 +1389,13 @@ if (typeof document !== 'undefined') {
     const s = settings();
     $('sGistId').value = s.gistId;
     $('sToken').value = s.token;
+    $('sR2Account').value = s.r2.accountId;
+    $('sR2Bucket').value = s.r2.bucket;
+    $('sR2AccessKey').value = s.r2.accessKeyId;
+    $('sR2Secret').value = s.r2.secretAccessKey;
     $('testResult').textContent = '';
     $('syncResult').textContent = '';
+    renderSyncState();
     refreshRestoreButtons();
     $('settingsModal').classList.remove('hidden');
   }
@@ -919,15 +1474,31 @@ if (typeof document !== 'undefined') {
   function saveSettingsFromInputs() {
     const gistId = cleanGistId($('sGistId').value);
     const token = cleanCredential($('sToken').value);
+    const r2 = cleanR2Config({
+      accountId: $('sR2Account').value, bucket: $('sR2Bucket').value,
+      accessKeyId: $('sR2AccessKey').value, secretAccessKey: $('sR2Secret').value
+    });
     $('sGistId').value = gistId;
     $('sToken').value = token;
-    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token }));
+    $('sR2Account').value = r2.accountId;
+    $('sR2Bucket').value = r2.bucket;
+    $('sR2AccessKey').value = r2.accessKeyId;
+    $('sR2Secret').value = r2.secretAccessKey;
+    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token, r2 }));
     renderSyncState();
-    return { gistId, token };
+    return { gistId, token, r2 };
   }
   $('btnSaveSettings').addEventListener('click', () => {
-    saveSettingsFromInputs();
-    setStatus('设置已保存' + limitTag());
+    const s = saveSettingsFromInputs();
+    const missing = r2MissingFields(s.r2);
+    if (missing.length === 0) {
+      setStatus('设置已保存 · ' + (s.gistId && s.token ? 'R2 为主、Gist 备份双写' : 'R2 同步') + limitTag());
+    } else if (missing.length < 4) {
+      setStatus('设置已保存 · R2 配置不完整（缺 ' +
+        missing.map(k => R2_FIELD_LABELS[k]).join('、') + '），暂只用 Gist' + limitTag());
+    } else {
+      setStatus('设置已保存' + limitTag());
+    }
   });
 
   let syncing = false, syncQueued = false, syncRetryTimer = null;
@@ -961,63 +1532,17 @@ if (typeof document !== 'undefined') {
     if (syncing) { syncQueued = true; setStatus('同步中…'); return false; }
     syncing = true;
     setStatus('同步中…');
-    const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
-    /* 每请求 15 秒超时 + 自动重试退避：网络抖动自愈，挂住也不无限转圈。 */
-    const doFetch = (url, opts, step, timeoutMs) =>
-      fetchWithRetry((u, o) => fetchWithTimeout(fetch, u, o, timeoutMs || 30000), url, opts, null, step);
-    /* raw_url 是 gist.githubusercontent.com 域名，带 Authorization 头会触发
-       跨域预检（该域名不放行此头），fetch 直接 TypeError，看起来像连不上。
-       raw 链接本身可直接读，不带任何自定义头（与资产模块旧做法一致）。 */
-    const fetchRawText = async url => {
-      const r = await doFetch(url, { cache: 'no-store' }, '读取远端分片');
-      if (!r.ok) throw httpSyncError('读取远端分片', r.status, r.headers);
-      return r.text();
-    };
+    const channel = createGistChannel(fetch, s.gistId, s.token);
     try {
-      const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers }, '读取远端');
-      if (!r.ok) throw httpSyncError('读取远端', r.status, r.headers);
-      const gist = await r.json();
-      const remote = await readGistState(gist, fetchRawText);
+      const remote = await channel.read();
       const meta = syncMeta();
       savePreSyncBackup(state);
       const plan = planSync(state, remote, meta.base || null);
       state = plan.state;
-      const imported = await importLegacyFromGist(gist, fetchRawText);
+      const legacy = channel.legacyContext();
+      const imported = legacy ? await importLegacyFromGist(legacy.gist, legacy.fetchRawText) : [];
       const needPush = plan.needPush || imported.length > 0;
-      if (needPush) {
-        const payload = buildGistWritePayload(state, Object.keys(gist.files || {}), gist.files || {});
-        /* 冲突备份随同一次写入存进 Gist，另一台也能取回，不只留本机。 */
-        for (const c of plan.conflicts) {
-          payload.files['workbench-conflict-' + c.module + '-' + Date.now() + '.json'] =
-            { content: JSON.stringify({ module: c.module, kept: c.kept, at: Date.now(), data: c.loser }) };
-        }
-        const patchOnce = async files => {
-          const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
-            method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ files })
-          }, '写入远端', 60000);
-          if (!w.ok) throw httpSyncError('写入远端', w.status, w.headers);
-        };
-        try {
-          await patchOnce(payload.files);
-        } catch (e) {
-          /* 单次大 PATCH 网络层失败：拆小批逐批写（清单最后）。 */
-          if (!e || (e.kind !== 'network' && e.kind !== 'timeout')) throw e;
-          const batches = splitWriteBatches(payload.files);
-          if (batches.length <= 1) throw e;
-          for (const b of batches) await patchOnce(b);
-        }
-        /* 写后回读校验：远端内容与本机一致才报成功，不一致按失败排队重试。 */
-        const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers }, '回读校验');
-        if (!vr.ok) throw httpSyncError('回读校验', vr.status, vr.headers);
-        const remoteAfter = await readGistState(await vr.json(), fetchRawText);
-        for (const k of MODULE_KEYS) {
-          const a = state.modules[k], b = remoteAfter && remoteAfter.modules ? remoteAfter.modules[k] : null;
-          if (moduleContentKey(a) !== moduleContentKey(b)) {
-            const err = new Error('写入后回读不一致，已排队自动重试'); err.kind = 'verify'; err.retryable = true; throw err;
-          }
-        }
-      }
+      if (needPush) await channel.write(state, { conflicts: plan.conflicts });
       saveConflictBackups(plan.conflicts);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
       saveSyncMeta({ base: syncBaseOf(state), lastSyncAt: Date.now(), failCount: 0, lastFailAt: 0, lastFailReason: '' });
@@ -1058,36 +1583,114 @@ if (typeof document !== 'undefined') {
       if (retryable) {
         const delay = Math.min(300000, 30000 * Math.pow(2, Math.min(failCount - 1, 4)));
         clearTimeout(syncRetryTimer);
-        syncRetryTimer = setTimeout(() => { gistSync(); }, delay);
+        syncRetryTimer = setTimeout(() => { syncNow(); }, delay);
         nextText = ' · ' + Math.round(delay / 1000) + '秒后自动重试';
       }
       setStatus('同步失败：' + errText(e) + ' · ' + lastSyncText() + nextText + limitTag());
       return false;
     } finally {
       syncing = false;
-      if (syncQueued) { syncQueued = false; gistSync(); }
+      if (syncQueued) { syncQueued = false; syncNow(); }
     }
+  }
+
+  /* 双通道同步：R2 为主、Gist 备份双写。任一通道失败不丢数据、不推进
+     base，失败通道下轮自动补齐；状态文案标明每个通道到哪一步。 */
+  async function dualSync() {
+    if (!loaded) { setStatus('数据加载中，稍后再同步'); return false; }
+    const s = settings();
+    if (syncing) { syncQueued = true; setStatus('同步中…'); return false; }
+    syncing = true;
+    setStatus('同步中…');
+    try {
+      const channels = [createR2Channel(fetch, s.r2)];
+      let gistChannel = null;
+      if (s.gistId && s.token) {
+        gistChannel = createGistChannel(fetch, s.gistId, s.token);
+        channels.push(gistChannel);
+      }
+      const result = await runDualSync({
+        local: state,
+        base: syncMeta().base || null,
+        channels,
+        setLocal: next => { state = next; },
+        persist,
+        savePreSyncBackup,
+        saveConflictBackups,
+        afterMerge: async () => {
+          const legacy = gistChannel && gistChannel.legacyContext();
+          return legacy ? importLegacyFromGist(legacy.gist, legacy.fetchRawText) : [];
+        }
+      });
+      const label = k => (NAV.find(n => n.id === k) || {}).label || k;
+      if (result.status === 'ok') {
+        saveSyncMeta({ base: syncBaseOf(state), lastSyncAt: Date.now(),
+          failCount: 0, lastFailAt: 0, lastFailReason: '' });
+      }
+      try {
+        renderHome();
+        renderSyncState();
+        const changed = new Set([...result.pulled, ...result.imported]);
+        for (const name of changed) {
+          bumpModuleGen(name);
+          if (mounted[name]) mountModule(name, false, true);
+        }
+      } catch (e) { /* 渲染异常不把同步结果报反 */ }
+      let retryText = '';
+      if (result.status !== 'ok') {
+        const failCount = (syncMeta().failCount || 0) + 1;
+        const reason = result.channels.filter(c => c.error)
+          .map(c => c.name + '：' + errText(c.error)).join('；');
+        saveSyncMeta({ failCount, lastFailAt: Date.now(), lastFailReason: reason });
+        if (result.retryable) {
+          const delay = Math.min(300000, 30000 * Math.pow(2, Math.min(failCount - 1, 4)));
+          clearTimeout(syncRetryTimer);
+          syncRetryTimer = setTimeout(() => { syncNow(); }, delay);
+          retryText = ' · ' + Math.round(delay / 1000) + '秒后自动重试';
+        } else {
+          retryText = ' · 修好配置后点「立即同步」';
+        }
+      }
+      setStatus(formatDualSyncMessage(result,
+        { label, lastSyncText: lastSyncText(), retryText }) + limitTag());
+      return result.status === 'ok';
+    } catch (e) {
+      setStatus('同步失败：' + errText(e) + ' · ' + lastSyncText() + limitTag());
+      return false;
+    } finally {
+      syncing = false;
+      if (syncQueued) { syncQueued = false; syncNow(); }
+    }
+  }
+  /* 同步入口分发：配了 R2 走双写；没配 R2 与原来完全一致（只走 Gist）。 */
+  function syncNow() {
+    const s = settings();
+    if (isR2Configured(s.r2)) return dualSync();
+    const missing = r2MissingFields(s.r2);
+    if (missing.length < 4 && !(s.gistId && s.token)) {
+      setStatus('R2 配置不完整（缺 ' + missing.map(k => R2_FIELD_LABELS[k]).join('、') + '），填齐四项后同步' + limitTag());
+      return Promise.resolve(false);
+    }
+    return gistSync();
   }
   /* 打开先拉取：启动/切回前台/进入模块时，距上次成功同步超 60 秒先同步。
      本机无真实改动时 gistSync 只拉不推，不会拿旧快照覆盖远端。 */
   function maybeSyncIfStale() {
     if (!loaded || syncing) return;
-    const s = settings();
-    if (!s.gistId || !s.token) return;
+    if (!hasSyncConfig(settings())) return;
     if (Date.now() - (syncMeta().lastSyncAt || 0) < 60000) return;
-    gistSync();
+    syncNow();
   }
   function scheduleSync() {
-    const s = settings();
-    if (!s.gistId || !s.token) return;
-    clearTimeout(syncTimer); syncTimer = setTimeout(gistSync, 2500);
+    if (!hasSyncConfig(settings())) return;
+    clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 2500);
   }
   $('btnSyncNow').addEventListener('click', async () => {
     const btn = $('btnSyncNow');
     btn.disabled = true;
     try {
       saveSettingsFromInputs();
-      await gistSync();
+      await syncNow();
     } catch (e) {
       setStatus('同步失败：' + errText(e) + limitTag());
     } finally {
@@ -1097,12 +1700,13 @@ if (typeof document !== 'undefined') {
   const retryBtn = $('btnRetrySync');
   if (retryBtn) retryBtn.addEventListener('click', async () => {
     retryBtn.disabled = true;
-    try { await gistSync(); } finally { retryBtn.disabled = false; }
+    try { await syncNow(); } finally { retryBtn.disabled = false; }
   });
   window.addEventListener('online', () => { maybeSyncIfStale(); });
   $('btnCreateGist').addEventListener('click', async () => {
     if (!loaded) { setStatus('数据加载中，稍后再创建'); return; }
-    const { token } = saveSettingsFromInputs();
+    const saved = saveSettingsFromInputs();
+    const token = saved.token;
     if (!token) { setStatus('先填 GitHub Token'); return; }
     if (planAutoCreate($('sGistId').value).needsConfirm &&
         !confirm('将新建一个 Gist 并替换当前 Gist ID，本地数据会同步到新 Gist。继续？')) return;
@@ -1112,11 +1716,27 @@ if (typeof document !== 'undefined') {
     try {
       const id = await createGist((u, o) => fetchWithTimeout(fetch, u, o, 15000), token, state);
       $('sGistId').value = id;
-      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token }));
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token, r2: saved.r2 }));
       renderSyncState();
-      if (await gistSync()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
+      if (await syncNow()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {
       setStatus('创建失败：' + errText(e) + limitTag());
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('btnTestR2').addEventListener('click', async () => {
+    const btn = $('btnTestR2');
+    btn.disabled = true;
+    $('testResult').textContent = '测试 R2 中…';
+    try {
+      const cfg = cleanR2Config({
+        accountId: $('sR2Account').value, bucket: $('sR2Bucket').value,
+        accessKeyId: $('sR2AccessKey').value, secretAccessKey: $('sR2Secret').value
+      });
+      $('testResult').textContent = await testR2Connection(fetch, cfg);
+    } catch (e) {
+      $('testResult').textContent = '测试失败：' + errText(e);
     } finally {
       btn.disabled = false;
     }
@@ -1835,6 +2455,7 @@ if (typeof document !== 'undefined') {
     const p = prefs();
     if (p.srMarket === 'A' || p.srMarket === 'US') srState.market = p.srMarket;
     setStatus(store.getMode() === 'ls' ? '本机存储受限' : '');
+    renderSyncState();
     renderHome();
     if (MODULES[curView]) mountModule(curView);
     maybeSyncIfStale();
