@@ -447,6 +447,14 @@ function r2MissingFields(cfg) {
   return Object.keys(R2_FIELD_LABELS).filter(k => !c[k]);
 }
 function isR2Configured(cfg) { return r2MissingFields(cfg).length === 0; }
+/* Gist 备份同步开关：默认开（旧设置无此字段=开）；关掉后同步只走 R2，
+   读和写都不碰 Gist。没配齐 R2 时不许关——否则没有任何同步通道，
+   强制按开处理，保存时明确提示。配置本身保留，随时可开回。 */
+function gistSyncEnabled(rawSettings) {
+  const r = rawSettings && typeof rawSettings === 'object' ? rawSettings : {};
+  if (r.gistSync !== false) return true;
+  return !isR2Configured(r.r2);
+}
 
 /* 数据体积：当前状态 JSON 的 UTF-8 字节数、MB、按 Gist 分片上限切的片数。
    设置页与顶栏状态都显示这个口径。 */
@@ -920,13 +928,14 @@ function formatDualSyncMessage(result, opts) {
     } else if (result.recovered && result.recovered.length) {
       msg = '已阻止空数据覆盖，' + result.recovered.map(label).join('、') + '数据已保留/恢复（' + names + '）';
     } else if (result.pulled.length && result.channels.some(c => c.writeOk && !c.skipped)) {
-      msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）并双写（' + names + '）';
+      msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）并' +
+        (result.channels.length > 1 ? '双写' : '同步') + '（' + names + '）';
     } else if (result.pulled.length) {
       msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）（' + names + '）';
     } else if (result.channels.some(c => c.writeOk && !c.skipped)) {
-      msg = '已双写同步（' + names + '）';
+      msg = result.channels.length > 1 ? '已双写同步（' + names + '）' : '已同步（' + names + '）';
     } else {
-      msg = '已同步，无变化（' + names + '）';
+      msg = result.channels.length > 1 ? '已同步，无变化（' + names + '）' : '已同步（' + names + '），无变化';
     }
     return msg + ' · ' + time;
   }
@@ -1049,7 +1058,7 @@ if (typeof module !== 'undefined' && module.exports) {
     stateSizeInfo, formatStateSize, sigv4Headers, r2ObjectUrl, parseS3Error, r2HttpError,
     r2Request, r2GetObject, r2HeadObject, r2PutObject, r2ReadState, r2WriteState,
     testR2Connection, conflictBackupKey, createGistChannel, createR2Channel,
-    mergeDualRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage };
+    mergeDualRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage, gistSyncEnabled };
 }
 
 if (typeof document !== 'undefined') {
@@ -1133,10 +1142,12 @@ if (typeof document !== 'undefined') {
   function settings() {
     let s = {};
     try { s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { s = {}; }
-    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token), r2: cleanR2Config(s.r2) };
+    const r2 = cleanR2Config(s.r2);
+    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token), r2,
+      gistSync: gistSyncEnabled({ gistSync: s.gistSync, r2 }) };
   }
   function hasSyncConfig(s) {
-    return isR2Configured(s.r2) || !!(s.gistId && s.token);
+    return isR2Configured(s.r2) || (s.gistSync && !!(s.gistId && s.token));
   }
   /* 状态同时写顶栏和设置弹窗内的状态行：弹窗打开时顶栏被盖住，
      同步进度/结果/失败原因必须在弹窗里看得见，不能点了像没反应。 */
@@ -1163,7 +1174,8 @@ if (typeof document !== 'undefined') {
     const r2partial = !r2ok && r2MissingFields(s.r2).length < 4;
     const gistok = !!(s.gistId && s.token);
     let label;
-    if (r2ok && gistok) label = '<span class="dot"></span>R2 主 · Gist 备份';
+    if (r2ok && gistok && s.gistSync) label = '<span class="dot"></span>R2 主 · Gist 备份';
+    else if (r2ok && !s.gistSync) label = '<span class="dot"></span>R2 同步（Gist 已关）';
     else if (r2ok) label = '<span class="dot"></span>R2 同步';
     else if (gistok) label = '<span class="dot"></span>同步已配置' + (r2partial ? ' · R2 配置不完整' : '');
     else label = '<span class="dot off"></span>未配置同步' + (r2partial ? ' · R2 配置不完整' : '');
@@ -1389,6 +1401,7 @@ if (typeof document !== 'undefined') {
     const s = settings();
     $('sGistId').value = s.gistId;
     $('sToken').value = s.token;
+    $('sGistSync').checked = s.gistSync;
     $('sR2Account').value = s.r2.accountId;
     $('sR2Bucket').value = s.r2.bucket;
     $('sR2AccessKey').value = s.r2.accessKeyId;
@@ -1478,21 +1491,28 @@ if (typeof document !== 'undefined') {
       accountId: $('sR2Account').value, bucket: $('sR2Bucket').value,
       accessKeyId: $('sR2AccessKey').value, secretAccessKey: $('sR2Secret').value
     });
+    const wantGistSync = $('sGistSync').checked;
+    const gistSync = gistSyncEnabled({ gistSync: wantGistSync, r2 });
+    const gistSyncBlocked = !wantGistSync && gistSync;
+    $('sGistSync').checked = gistSync;
     $('sGistId').value = gistId;
     $('sToken').value = token;
     $('sR2Account').value = r2.accountId;
     $('sR2Bucket').value = r2.bucket;
     $('sR2AccessKey').value = r2.accessKeyId;
     $('sR2Secret').value = r2.secretAccessKey;
-    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token, r2 }));
+    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token, r2, gistSync }));
     renderSyncState();
-    return { gistId, token, r2 };
+    return { gistId, token, r2, gistSync, gistSyncBlocked };
   }
   $('btnSaveSettings').addEventListener('click', () => {
     const s = saveSettingsFromInputs();
     const missing = r2MissingFields(s.r2);
-    if (missing.length === 0) {
-      setStatus('设置已保存 · ' + (s.gistId && s.token ? 'R2 为主、Gist 备份双写' : 'R2 同步') + limitTag());
+    if (s.gistSyncBlocked) {
+      setStatus('设置已保存 · R2 未配齐，Gist 备份同步不能关，已保持开启' + limitTag());
+    } else if (missing.length === 0) {
+      setStatus('设置已保存 · ' + (!s.gistSync ? '只走 R2（Gist 已关）'
+        : (s.gistId && s.token ? 'R2 为主、Gist 备份双写' : 'R2 同步')) + limitTag());
     } else if (missing.length < 4) {
       setStatus('设置已保存 · R2 配置不完整（缺 ' +
         missing.map(k => R2_FIELD_LABELS[k]).join('、') + '），暂只用 Gist' + limitTag());
@@ -1605,7 +1625,7 @@ if (typeof document !== 'undefined') {
     try {
       const channels = [createR2Channel(fetch, s.r2)];
       let gistChannel = null;
-      if (s.gistId && s.token) {
+      if (s.gistSync && s.gistId && s.token) {
         gistChannel = createGistChannel(fetch, s.gistId, s.token);
         channels.push(gistChannel);
       }
@@ -1716,7 +1736,7 @@ if (typeof document !== 'undefined') {
     try {
       const id = await createGist((u, o) => fetchWithTimeout(fetch, u, o, 15000), token, state);
       $('sGistId').value = id;
-      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token, r2: saved.r2 }));
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token, r2: saved.r2, gistSync: saved.gistSync }));
       renderSyncState();
       if (await syncNow()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {

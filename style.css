@@ -144,3 +144,6 @@ a{text-decoration:none;color:inherit}
 .statusrow{display:flex;align-items:center;gap:10px}
 .statusrow .statusline{flex:1}
 #btnRetrySync{flex:none;padding:4px 12px;font-size:13px}
+
+.switchrow{display:flex;align-items:center;gap:9px;font-size:14.5px;font-weight:700;color:var(--ink,#16324f);margin:16px 0 2px;cursor:pointer}
+.switchrow input{width:19px;height:19px;accent-color:var(--blue);cursor:pointer}
