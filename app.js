@@ -1028,7 +1028,7 @@ function mergeVolInfo(rows, volRows) {
     const v = m.get(r.symbol);
     if (!v) return r;
     return { ...r, volume_ratio: v.volume_ratio,
-      in_expansion_list: !!v.in_expansion_list, in_contraction_list: !!v.in_contraction_list };
+      in_expansion_list: !!v.in_expansion_list, in_contraction_list: !!v.in_contraction_list, mild_volume: !!v.mild_volume };
   });
 }
 function tradingDaysBetween(fromDate, toDate) {
@@ -1863,6 +1863,7 @@ if (typeof document !== 'undefined') {
     let tags = '';
     if (r.is_new_danger) tags += '<span class="tag new">新增</span>';
     if (r.in_expansion_list) tags += '<span class="tag exp">放量</span>';
+    if (r.mild_volume) tags += '<span class="tag exp">温和放量</span>';
     else if (r.in_contraction_list) tags += '<span class="tag con">缩量</span>';
     return tags;
   }
