@@ -453,7 +453,86 @@ function isR2Configured(cfg) { return r2MissingFields(cfg).length === 0; }
 function gistSyncEnabled(rawSettings) {
   const r = rawSettings && typeof rawSettings === 'object' ? rawSettings : {};
   if (r.gistSync !== false) return true;
-  return !isR2Configured(r.r2);
+  return !(isR2Configured(r.r2) || isAccountLoggedIn(r.account));
+}
+
+/* ---- 账号同步通道（Cloudflare Worker 中间层，方案一） ----
+   登录一次拿会话令牌（存本机 localStorage，90 天），之后自动同步，
+   不用填任何密钥。Worker 绑定 Liu 自己的 R2 桶，与直连 R2 通道共用
+   同一份 workbench/state.json；密码只在登录瞬间发给 Worker 校验，
+   本机不存密码，前端不持有 R2 密钥。 */
+const ACCOUNT_API = 'https://workbench-sync.114678891.workers.dev';
+function cleanAccount(raw) {
+  const a = raw && typeof raw === 'object' ? raw : {};
+  return {
+    username: typeof a.username === 'string' ? a.username.trim() : '',
+    token: typeof a.token === 'string' ? a.token.trim() : '',
+    expiresAt: typeof a.expiresAt === 'number' ? a.expiresAt : 0
+  };
+}
+function isAccountLoggedIn(raw) {
+  const a = cleanAccount(raw);
+  return !!(a.token && a.expiresAt > Date.now());
+}
+async function accountRequest(fetchFn, path, opts) {
+  const o = opts || {};
+  const step = o.step || '账号同步';
+  let r;
+  try {
+    r = await fetchWithTimeout(fetchFn, ACCOUNT_API + path, {
+      method: o.method || 'GET',
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+        o.token ? { 'Authorization': 'Bearer ' + o.token } : {}),
+      body: o.body !== undefined ? JSON.stringify(o.body) : undefined,
+      cache: 'no-store'
+    }, o.timeoutMs || 30000);
+  } catch (e) {
+    const err = new Error(step + '失败（网络）：连不上账号服务器，检查网络后重试');
+    err.kind = 'network'; err.retryable = true; throw err;
+  }
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* 下面统一报 */ }
+  if (!r.ok || !data || data.ok !== true) {
+    const msg = (data && data.error) || ('HTTP ' + r.status);
+    const err = new Error(step + '失败：' + msg);
+    err.kind = r.status === 401 ? 'auth' : (r.status >= 500 ? 'server' : 'config');
+    err.retryable = r.status >= 500;
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+function createAccountChannel(fetchFn, account, opts) {
+  const a = cleanAccount(account);
+  return {
+    name: '账号',
+    async read() {
+      const data = await accountRequest(fetchFn, '/state',
+        { token: a.token, step: '账号读取远端' });
+      if (data.state && !isValidStateShape(data.state)) {
+        const err = new Error('账号读取远端失败（数据损坏）：远端数据形状不对，已中止同步，不会覆盖');
+        err.kind = 'verify'; err.retryable = false; throw err;
+      }
+      return data.state || null;
+    },
+    async write(state, ctx) {
+      await accountRequest(fetchFn, '/state', {
+        method: 'PUT', token: a.token, step: '账号写入远端', timeoutMs: 60000,
+        body: { state, prevRemote: (ctx && ctx.prevRemote) || null,
+          conflicts: (ctx && ctx.conflicts) || [] }
+      });
+      /* 回读校验与其它通道同一口径：读回逐模块比对，不一致不报成功。 */
+      const after = await this.read();
+      for (const k of MODULE_KEYS) {
+        const x = state.modules[k], y = after && after.modules ? after.modules[k] : null;
+        if (moduleContentKey(x) !== moduleContentKey(y)) {
+          const err = new Error('账号回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
+          err.kind = 'verify'; err.retryable = true; throw err;
+        }
+      }
+      return true;
+    }
+  };
 }
 
 /* 数据体积：当前状态 JSON 的 UTF-8 字节数、MB、按 Gist 分片上限切的片数。
@@ -832,6 +911,36 @@ function mergeDualRemotes(local, primary, backup, base) {
     conflicts, recovered: union(remotePlan.recovered, plan.recovered) };
 }
 
+/* 多通道远端合并（账号 + R2 + Gist）：逐份远端与已合并结果再 planSync，
+   口径与双通道一致——冲突检出、落败份进备份、空不覆盖。
+   remotes 里 undefined = 该通道读失败（不参与合并也不写入），null = 无数据。 */
+function mergeMultiRemotes(local, remotes, base) {
+  const known = (remotes || []).filter(r => r !== undefined);
+  if (!known.length) return null;
+  let remoteMerged = null;
+  const conflicts = [];
+  const recovered = [];
+  for (const remote of known) {
+    if (!remote) continue;
+    if (!remoteMerged) { remoteMerged = remote; continue; }
+    const p = planSync(remoteMerged, remote, base);
+    remoteMerged = p.state;
+    conflicts.push(...p.conflicts);
+    recovered.push(...(p.recovered || []));
+  }
+  const plan = planSync(local, remoteMerged, base);
+  conflicts.push(...plan.conflicts);
+  recovered.push(...(plan.recovered || []));
+  const seen = new Set(), uniqConflicts = [];
+  for (const c of conflicts) {
+    const key = c.module + '|' + fnv1a(moduleContentKey(c.loser));
+    if (seen.has(key)) continue;
+    seen.add(key); uniqConflicts.push(c);
+  }
+  return { state: plan.state, pulled: plan.pulled, pushed: plan.pushed,
+    conflicts: uniqConflicts, recovered: Array.from(new Set(recovered)) };
+}
+
 /* 某通道是否需要写入合并结果：远端还没有数据要种下；模块 updatedAt
    与远端不同（真实编辑/从另一通道拉到的新版/空壳恢复）要写；
    仅缓存内容不同（updatedAt 相同）不写——缓存保存不上传。
@@ -876,9 +985,8 @@ async function runDualSync(deps) {
       imported: [], channels: results };
   }
   if (deps.savePreSyncBackup) deps.savePreSyncBackup(deps.local);
-  const primary = reads[0] ? (reads[0].ok ? reads[0].remote : undefined) : undefined;
-  const backup = reads[1] ? (reads[1].ok ? reads[1].remote : undefined) : undefined;
-  const merged = mergeDualRemotes(deps.local, primary, backup, deps.base || null);
+  const merged = mergeMultiRemotes(deps.local,
+    reads.map(r => r.ok ? r.remote : undefined), deps.base || null);
   const state = merged.state;
   if (deps.setLocal) deps.setLocal(state);
   let imported = [];
@@ -929,11 +1037,11 @@ function formatDualSyncMessage(result, opts) {
       msg = '已阻止空数据覆盖，' + result.recovered.map(label).join('、') + '数据已保留/恢复（' + names + '）';
     } else if (result.pulled.length && result.channels.some(c => c.writeOk && !c.skipped)) {
       msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）并' +
-        (result.channels.length > 1 ? '双写' : '同步') + '（' + names + '）';
+        (result.channels.length > 1 ? '多写' : '同步') + '（' + names + '）';
     } else if (result.pulled.length) {
       msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）（' + names + '）';
     } else if (result.channels.some(c => c.writeOk && !c.skipped)) {
-      msg = result.channels.length > 1 ? '已双写同步（' + names + '）' : '已同步（' + names + '）';
+      msg = result.channels.length > 1 ? '已多写同步（' + names + '）' : '已同步（' + names + '）';
     } else {
       msg = result.channels.length > 1 ? '已同步，无变化（' + names + '）' : '已同步（' + names + '），无变化';
     }
@@ -1058,7 +1166,8 @@ if (typeof module !== 'undefined' && module.exports) {
     stateSizeInfo, formatStateSize, sigv4Headers, r2ObjectUrl, parseS3Error, r2HttpError,
     r2Request, r2GetObject, r2HeadObject, r2PutObject, r2ReadState, r2WriteState,
     testR2Connection, conflictBackupKey, createGistChannel, createR2Channel,
-    mergeDualRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage, gistSyncEnabled };
+    mergeDualRemotes, mergeMultiRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage, gistSyncEnabled,
+    ACCOUNT_API, cleanAccount, isAccountLoggedIn, accountRequest, createAccountChannel };
 }
 
 if (typeof document !== 'undefined') {
@@ -1143,11 +1252,13 @@ if (typeof document !== 'undefined') {
     let s = {};
     try { s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { s = {}; }
     const r2 = cleanR2Config(s.r2);
-    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token), r2,
-      gistSync: gistSyncEnabled({ gistSync: s.gistSync, r2 }) };
+    const account = cleanAccount(s.account);
+    return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token), r2, account,
+      gistSync: gistSyncEnabled({ gistSync: s.gistSync, r2, account }) };
   }
   function hasSyncConfig(s) {
-    return isR2Configured(s.r2) || (s.gistSync && !!(s.gistId && s.token));
+    return isAccountLoggedIn(s.account) || isR2Configured(s.r2) ||
+      (s.gistSync && !!(s.gistId && s.token));
   }
   /* 状态同时写顶栏和设置弹窗内的状态行：弹窗打开时顶栏被盖住，
      同步进度/结果/失败原因必须在弹窗里看得见，不能点了像没反应。 */
@@ -1173,8 +1284,10 @@ if (typeof document !== 'undefined') {
     const r2ok = isR2Configured(s.r2);
     const r2partial = !r2ok && r2MissingFields(s.r2).length < 4;
     const gistok = !!(s.gistId && s.token);
+    const acctok = isAccountLoggedIn(s.account);
     let label;
-    if (r2ok && gistok && s.gistSync) label = '<span class="dot"></span>R2 主 · Gist 备份';
+    if (acctok) label = '<span class="dot"></span>账号同步 · ' + s.account.username;
+    else if (r2ok && gistok && s.gistSync) label = '<span class="dot"></span>R2 主 · Gist 备份';
     else if (r2ok && !s.gistSync) label = '<span class="dot"></span>R2 同步（Gist 已关）';
     else if (r2ok) label = '<span class="dot"></span>R2 同步';
     else if (gistok) label = '<span class="dot"></span>同步已配置' + (r2partial ? ' · R2 配置不完整' : '');
@@ -1406,6 +1519,10 @@ if (typeof document !== 'undefined') {
     $('sR2Bucket').value = s.r2.bucket;
     $('sR2AccessKey').value = s.r2.accessKeyId;
     $('sR2Secret').value = s.r2.secretAccessKey;
+    $('sAcctUser').value = s.account.username;
+    $('sAcctPass').value = '';
+    $('sAcctCode').value = '';
+    renderAccountState();
     $('testResult').textContent = '';
     $('syncResult').textContent = '';
     renderSyncState();
@@ -1477,6 +1594,59 @@ if (typeof document !== 'undefined') {
     setStatus('已恢复冲突备份（' + label + '），正在同步');
     refreshRestoreButtons();
   });
+  function renderAccountState() {
+    const s = settings();
+    const el = $('acctState');
+    if (!el) return;
+    el.textContent = isAccountLoggedIn(s.account)
+      ? '已登录 · ' + s.account.username + ' · 登录有效期至 ' +
+        new Date(s.account.expiresAt).toLocaleDateString()
+      : '未登录';
+    $('btnAcctLogout').classList.toggle('hidden', !isAccountLoggedIn(s.account));
+  }
+  function saveAccountSession(account) {
+    let s = {};
+    try { s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { s = {}; }
+    s.account = cleanAccount(account);
+    localStorage.setItem(LS_SETTINGS, JSON.stringify(s));
+    renderSyncState();
+    renderAccountState();
+  }
+  async function accountAuth(kind) {
+    const username = $('sAcctUser').value.trim();
+    const password = $('sAcctPass').value;
+    if (!username || !password) { setStatus('填用户名和密码'); return; }
+    const btn = kind === 'register' ? $('btnAcctRegister') : $('btnAcctLogin');
+    btn.disabled = true;
+    setStatus(kind === 'register' ? '注册中…' : '登录中…');
+    try {
+      const body = { username, password };
+      if (kind === 'register') body.setupCode = $('sAcctCode').value.trim();
+      const data = await accountRequest(fetch, '/auth/' + kind,
+        { method: 'POST', body, step: kind === 'register' ? '注册' : '登录' });
+      saveSettingsFromInputs();
+      saveAccountSession({ username: data.username, token: data.token, expiresAt: data.expiresAt });
+      $('sAcctPass').value = '';
+      $('sAcctCode').value = '';
+      setStatus('已登录 · ' + data.username + '，正在同步');
+      await syncNow();
+    } catch (e) {
+      setStatus(errText(e));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $('btnAcctLogin').addEventListener('click', () => accountAuth('login'));
+  $('btnAcctRegister').addEventListener('click', () => accountAuth('register'));
+  $('btnAcctLogout').addEventListener('click', async () => {
+    const s = settings();
+    try {
+      await accountRequest(fetch, '/auth/logout',
+        { method: 'POST', token: s.account.token, step: '退出登录' });
+    } catch (e) { /* 服务端会话过期也照样清本机 */ }
+    saveAccountSession({ username: s.account.username, token: '', expiresAt: 0 });
+    setStatus('已退出账号同步，本机数据保留');
+  });
   function closeSettings() { $('settingsModal').classList.add('hidden'); }
   $('btnSettings').addEventListener('click', openSettings);
   $('btnSettingsSide').addEventListener('click', openSettings);
@@ -1492,7 +1662,8 @@ if (typeof document !== 'undefined') {
       accessKeyId: $('sR2AccessKey').value, secretAccessKey: $('sR2Secret').value
     });
     const wantGistSync = $('sGistSync').checked;
-    const gistSync = gistSyncEnabled({ gistSync: wantGistSync, r2 });
+    const account = settings().account;
+    const gistSync = gistSyncEnabled({ gistSync: wantGistSync, r2, account });
     const gistSyncBlocked = !wantGistSync && gistSync;
     $('sGistSync').checked = gistSync;
     $('sGistId').value = gistId;
@@ -1501,15 +1672,15 @@ if (typeof document !== 'undefined') {
     $('sR2Bucket').value = r2.bucket;
     $('sR2AccessKey').value = r2.accessKeyId;
     $('sR2Secret').value = r2.secretAccessKey;
-    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token, r2, gistSync }));
+    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token, r2, gistSync, account }));
     renderSyncState();
-    return { gistId, token, r2, gistSync, gistSyncBlocked };
+    return { gistId, token, r2, gistSync, gistSyncBlocked, account };
   }
   $('btnSaveSettings').addEventListener('click', () => {
     const s = saveSettingsFromInputs();
     const missing = r2MissingFields(s.r2);
     if (s.gistSyncBlocked) {
-      setStatus('设置已保存 · R2 未配齐，Gist 备份同步不能关，已保持开启' + limitTag());
+      setStatus('设置已保存 · 未登录账号且 R2 未配齐，Gist 备份同步不能关，已保持开启' + limitTag());
     } else if (missing.length === 0) {
       setStatus('设置已保存 · ' + (!s.gistSync ? '只走 R2（Gist 已关）'
         : (s.gistId && s.token ? 'R2 为主、Gist 备份双写' : 'R2 同步')) + limitTag());
@@ -1623,7 +1794,9 @@ if (typeof document !== 'undefined') {
     syncing = true;
     setStatus('同步中…');
     try {
-      const channels = [createR2Channel(fetch, s.r2)];
+      const channels = [];
+      if (isAccountLoggedIn(s.account)) channels.push(createAccountChannel(fetch, s.account));
+      if (isR2Configured(s.r2)) channels.push(createR2Channel(fetch, s.r2));
       let gistChannel = null;
       if (s.gistSync && s.gistId && s.token) {
         gistChannel = createGistChannel(fetch, s.gistId, s.token);
@@ -1682,10 +1855,10 @@ if (typeof document !== 'undefined') {
       if (syncQueued) { syncQueued = false; syncNow(); }
     }
   }
-  /* 同步入口分发：配了 R2 走双写；没配 R2 与原来完全一致（只走 Gist）。 */
+  /* 同步入口分发：已登录账号或配了 R2 走多通道；都没配与原来一致（只走 Gist）。 */
   function syncNow() {
     const s = settings();
-    if (isR2Configured(s.r2)) return dualSync();
+    if (isAccountLoggedIn(s.account) || isR2Configured(s.r2)) return dualSync();
     const missing = r2MissingFields(s.r2);
     if (missing.length < 4 && !(s.gistId && s.token)) {
       setStatus('R2 配置不完整（缺 ' + missing.map(k => R2_FIELD_LABELS[k]).join('、') + '），填齐四项后同步' + limitTag());
@@ -1736,7 +1909,7 @@ if (typeof document !== 'undefined') {
     try {
       const id = await createGist((u, o) => fetchWithTimeout(fetch, u, o, 15000), token, state);
       $('sGistId').value = id;
-      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token, r2: saved.r2, gistSync: saved.gistSync }));
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token, r2: saved.r2, gistSync: saved.gistSync, account: saved.account }));
       renderSyncState();
       if (await syncNow()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {
