@@ -188,7 +188,8 @@ function httpSyncError(step, status, headers) {
 /* 抗抖动：网络错误/超时/限流/5xx 自动重试，退避 1s→3s→7s，共 4 次尝试。
    Token/Gist 类错误不重试（重试也没用），立即报具体原因。 */
 const RETRY_DELAYS = [1000, 3000, 7000];
-async function fetchWithRetry(fetchFn, url, opts, sleepFn) {
+async function fetchWithRetry(fetchFn, url, opts, sleepFn, step) {
+  const stepLabel = step || '请求';
   const sleep = sleepFn || (ms => new Promise(r => setTimeout(r, ms)));
   let lastErr = null;
   for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
@@ -197,12 +198,13 @@ async function fetchWithRetry(fetchFn, url, opts, sleepFn) {
       const retryableStatus = r && (r.status === 429 || r.status >= 500 ||
         (r.status === 403 && r.headers && r.headers.get && r.headers.get('x-ratelimit-remaining') === '0'));
       if (!retryableStatus || attempt === RETRY_DELAYS.length) return r;
-      lastErr = httpSyncError('请求', r.status, r.headers);
+      lastErr = httpSyncError(stepLabel, r.status, r.headers);
     } catch (e) {
       if (e && e.name === 'TimeoutError') {
-        const err = new Error('连不上 GitHub，请求超时（已自动重试）'); err.kind = 'timeout'; err.retryable = true; lastErr = err;
+        const err = new Error(stepLabel + '超时（已自动重试）'); err.kind = 'timeout'; err.retryable = true; err.step = stepLabel; lastErr = err;
       } else if (isNetworkError(e)) {
-        const err = new Error(NETWORK_ERROR_MSG + '（已自动重试）'); err.kind = 'network'; err.retryable = true; lastErr = err;
+        const detail = (e && e.message) ? '（' + e.name + ': ' + e.message + '）' : '';
+        const err = new Error(stepLabel + '网络层失败' + detail + '，已自动重试'); err.kind = 'network'; err.retryable = true; err.step = stepLabel; lastErr = err;
       } else throw e;
       if (attempt === RETRY_DELAYS.length) throw lastErr;
     }
@@ -235,16 +237,41 @@ function splitTextByBytes(text, maxBytes) {
   if (start < text.length || chunks.length === 0) chunks.push(text.slice(start));
   return chunks;
 }
-function buildGistWritePayload(state, existingFileNames) {
+function buildGistWritePayload(state, existingFileNames, existingFiles) {
   const text = JSON.stringify(state);
   const chunks = splitTextByBytes(text, GIST_CHUNK_MAX_BYTES);
+  const all = {};
+  all[GIST_FILE] = JSON.stringify({ format: GIST_MANIFEST_FORMAT, chunks: chunks.length, length: text.length, hash: fnv1a(text) });
+  chunks.forEach((c, i) => { all[chunkFileName(i)] = c; });
   const files = {};
-  files[GIST_FILE] = { content: JSON.stringify({ format: GIST_MANIFEST_FORMAT, chunks: chunks.length, length: text.length, hash: fnv1a(text) }) };
-  chunks.forEach((c, i) => { files[chunkFileName(i)] = { content: c }; });
+  for (const name of Object.keys(all)) {
+    const ex = existingFiles && existingFiles[name];
+    /* 远端已有同内容文件就不重传：大状态下只传变了的分片，
+       避免每次整份 PATCH 数 MB 被网络/代理掐断。 */
+    if (ex && !ex.truncated && typeof ex.content === 'string' && ex.content === all[name]) continue;
+    files[name] = { content: all[name] };
+  }
   for (const name of existingFileNames || []) {
-    if (GIST_CHUNK_RE.test(name) && !(name in files)) files[name] = null;
+    if (GIST_CHUNK_RE.test(name) && !(name in all)) files[name] = null;
   }
   return { files };
+}
+/* 把写入拆成多批（清单最后）：单次大 PATCH 被掐断时逐批写，
+   每批体积小得多。清单在最后一批，写完前远端清单仍指向旧分片数。 */
+function splitWriteBatches(files, maxBytes) {
+  const limit = maxBytes || 400 * 1024;
+  const names = Object.keys(files || {}).sort((a, b) =>
+    (a === GIST_FILE ? 1 : 0) - (b === GIST_FILE ? 1 : 0));
+  const batches = [];
+  let cur = {}, curBytes = 0;
+  for (const name of names) {
+    const v = files[name];
+    const size = v && typeof v.content === 'string' ? v.content.length : 0;
+    if (curBytes > 0 && curBytes + size > limit) { batches.push(cur); cur = {}; curBytes = 0; }
+    cur[name] = v; curBytes += size;
+  }
+  if (Object.keys(cur).length) batches.push(cur);
+  return batches;
 }
 async function gistFileText(file, fetchRawText) {
   if (!file) return null;
@@ -492,7 +519,7 @@ function tradingDaysBetween(fromDate, toDate) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, moduleIsEmpty, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
+  module.exports = { SR_SITES, OLD_SITES, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, planSync, syncBaseOf, moduleContentKey, moduleIsEmpty, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, splitWriteBatches, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection, hasFlippedSupport, srSupportKind, srCounts, srKindCounts, srSections, srFilter, mergeVolInfo, tradingDaysBetween };
 }
 
 if (typeof document !== 'undefined') {
@@ -936,15 +963,19 @@ if (typeof document !== 'undefined') {
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
     /* 每请求 15 秒超时 + 自动重试退避：网络抖动自愈，挂住也不无限转圈。 */
-    const doFetch = (url, opts) => fetchWithRetry((u, o) => fetchWithTimeout(fetch, u, o, 15000), url, opts);
+    const doFetch = (url, opts, step, timeoutMs) =>
+      fetchWithRetry((u, o) => fetchWithTimeout(fetch, u, o, timeoutMs || 30000), url, opts, null, step);
+    /* raw_url 是 gist.githubusercontent.com 域名，带 Authorization 头会触发
+       跨域预检（该域名不放行此头），fetch 直接 TypeError，看起来像连不上。
+       raw 链接本身可直接读，不带任何自定义头（与资产模块旧做法一致）。 */
     const fetchRawText = async url => {
-      const r = await doFetch(url, { headers });
-      if (!r.ok) throw httpSyncError('读取', r.status, r.headers);
+      const r = await doFetch(url, { cache: 'no-store' }, '读取远端分片');
+      if (!r.ok) throw httpSyncError('读取远端分片', r.status, r.headers);
       return r.text();
     };
     try {
-      const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
-      if (!r.ok) throw httpSyncError('读取', r.status, r.headers);
+      const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers }, '读取远端');
+      if (!r.ok) throw httpSyncError('读取远端', r.status, r.headers);
       const gist = await r.json();
       const remote = await readGistState(gist, fetchRawText);
       const meta = syncMeta();
@@ -954,19 +985,30 @@ if (typeof document !== 'undefined') {
       const imported = await importLegacyFromGist(gist, fetchRawText);
       const needPush = plan.needPush || imported.length > 0;
       if (needPush) {
-        const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
+        const payload = buildGistWritePayload(state, Object.keys(gist.files || {}), gist.files || {});
         /* 冲突备份随同一次写入存进 Gist，另一台也能取回，不只留本机。 */
         for (const c of plan.conflicts) {
           payload.files['workbench-conflict-' + c.module + '-' + Date.now() + '.json'] =
             { content: JSON.stringify({ module: c.module, kept: c.kept, at: Date.now(), data: c.loser }) };
         }
-        const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
-          method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (!w.ok) throw httpSyncError('写入', w.status, w.headers);
+        const patchOnce = async files => {
+          const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
+            method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ files })
+          }, '写入远端', 60000);
+          if (!w.ok) throw httpSyncError('写入远端', w.status, w.headers);
+        };
+        try {
+          await patchOnce(payload.files);
+        } catch (e) {
+          /* 单次大 PATCH 网络层失败：拆小批逐批写（清单最后）。 */
+          if (!e || (e.kind !== 'network' && e.kind !== 'timeout')) throw e;
+          const batches = splitWriteBatches(payload.files);
+          if (batches.length <= 1) throw e;
+          for (const b of batches) await patchOnce(b);
+        }
         /* 写后回读校验：远端内容与本机一致才报成功，不一致按失败排队重试。 */
-        const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
+        const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers }, '回读校验');
         if (!vr.ok) throw httpSyncError('回读校验', vr.status, vr.headers);
         const remoteAfter = await readGistState(await vr.json(), fetchRawText);
         for (const k of MODULE_KEYS) {
