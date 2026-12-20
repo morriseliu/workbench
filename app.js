@@ -173,25 +173,42 @@ function cleanCredential(v) { return toHalfWidth(String(v || '')).replace(/[^A-Z
 function cleanGistId(v) { return toHalfWidth(String(v || '')).replace(/[^A-Za-z0-9]/g, ''); }
 function isNetworkError(e) { return !!e && (e.name === 'TypeError' || e instanceof TypeError); }
 const NETWORK_ERROR_MSG = '连不上 GitHub，检查网络或代理后重试';
-function httpSyncError(step, status) {
-  let msg = step + '失败 HTTP ' + status;
-  if (status === 401 || status === 403) msg += '：token 无效或权限不够';
-  else if (status === 404) msg += '：Gist 不存在或 token 无权访问';
-  return new Error(msg);
+function httpSyncError(step, status, headers) {
+  let msg = step + '失败 HTTP ' + status, kind = 'http', retryable = false;
+  const remaining = headers && headers.get ? headers.get('x-ratelimit-remaining') : null;
+  if (status === 401) { msg += '：Token 已失效或填错，请到设置里重新粘贴'; kind = 'token'; }
+  else if (status === 403 && (remaining === '0' || remaining === 0)) { msg += '：GitHub 限流，稍后自动重试'; kind = 'ratelimit'; retryable = true; }
+  else if (status === 403) { msg += '：Token 权限不够（需要 gist 权限）'; kind = 'token'; }
+  else if (status === 404) { msg += '：Gist 不存在或 Token 无权访问'; kind = 'gist'; }
+  else if (status === 429) { msg += '：GitHub 限流，稍后自动重试'; kind = 'ratelimit'; retryable = true; }
+  else if (status >= 500) { msg += '：GitHub 服务端异常，稍后自动重试'; kind = 'server'; retryable = true; }
+  const err = new Error(msg); err.kind = kind; err.retryable = retryable; err.status = status;
+  return err;
 }
+/* 抗抖动：网络错误/超时/限流/5xx 自动重试，退避 1s→3s→7s，共 4 次尝试。
+   Token/Gist 类错误不重试（重试也没用），立即报具体原因。 */
+const RETRY_DELAYS = [1000, 3000, 7000];
 async function fetchWithRetry(fetchFn, url, opts, sleepFn) {
-  try {
-    return await fetchFn(url, opts);
-  } catch (e) {
-    if (!isNetworkError(e)) throw e;
-    await (sleepFn || (ms => new Promise(r => setTimeout(r, ms))))(2000);
+  const sleep = sleepFn || (ms => new Promise(r => setTimeout(r, ms)));
+  let lastErr = null;
+  for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
     try {
-      return await fetchFn(url, opts);
-    } catch (e2) {
-      if (isNetworkError(e2)) throw new Error(NETWORK_ERROR_MSG);
-      throw e2;
+      const r = await fetchFn(url, opts);
+      const retryableStatus = r && (r.status === 429 || r.status >= 500 ||
+        (r.status === 403 && r.headers && r.headers.get && r.headers.get('x-ratelimit-remaining') === '0'));
+      if (!retryableStatus || attempt === RETRY_DELAYS.length) return r;
+      lastErr = httpSyncError('请求', r.status, r.headers);
+    } catch (e) {
+      if (e && e.name === 'TimeoutError') {
+        const err = new Error('连不上 GitHub，请求超时（已自动重试）'); err.kind = 'timeout'; err.retryable = true; lastErr = err;
+      } else if (isNetworkError(e)) {
+        const err = new Error(NETWORK_ERROR_MSG + '（已自动重试）'); err.kind = 'network'; err.retryable = true; lastErr = err;
+      } else throw e;
+      if (attempt === RETRY_DELAYS.length) throw lastErr;
     }
+    await sleep(RETRY_DELAYS[attempt]);
   }
+  throw lastErr || new Error(NETWORK_ERROR_MSG);
 }
 
 /* Gist 同步切块：GIST_FILE 存清单，状态 JSON 切成多块同存一个 Gist。
@@ -315,7 +332,7 @@ async function createGist(fetchFn, token, state, sleepFn) {
   const headers = { 'Authorization': 'Bearer ' + cleanCredential(token), 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json' };
   const payload = { description: '个人工作台数据', public: false, files: buildGistWritePayload(state, []).files };
   const r = await fetchWithRetry(fetchFn, 'https://api.github.com/gists', { method: 'POST', headers, body: JSON.stringify(payload) }, sleepFn);
-  if (!r.ok) throw httpSyncError('创建', r.status);
+  if (!r.ok) throw httpSyncError('创建', r.status, r.headers);
   const gist = await r.json();
   if (!gist || !gist.id) throw new Error('创建失败：GitHub 未返回 Gist ID');
   return gist.id;
@@ -560,6 +577,12 @@ if (typeof document !== 'undefined') {
     $('statusLine').textContent = msg || '';
     const el = $('syncResult');
     if (el) el.textContent = msg || '';
+    const btn = $('btnRetrySync');
+    if (btn) btn.classList.toggle('hidden', !(msg && msg.indexOf('同步失败') === 0));
+  }
+  function lastSyncText() {
+    const t = syncMeta().lastSyncAt;
+    return t ? '上次成功 ' + new Date(t).toLocaleString() : '尚无成功同步记录';
   }
   function errText(e) {
     if (e && e.name === 'TimeoutError') return '连不上 GitHub，请求超时，检查网络或代理后重试';
@@ -880,7 +903,7 @@ if (typeof document !== 'undefined') {
     setStatus('设置已保存' + limitTag());
   });
 
-  let syncing = false, syncQueued = false;
+  let syncing = false, syncQueued = false, syncRetryTimer = null;
   /* 同步前本机快照：每次同步真正改动本机数据前，先把当前整份状态存一份
      到 localStorage（保留最近 3 份），同步出任何问题都能在设置里恢复。 */
   function savePreSyncBackup(snapshot) {
@@ -912,16 +935,16 @@ if (typeof document !== 'undefined') {
     syncing = true;
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
-    /* 每请求 30 秒超时：网络挂住时给出可见失败，不无限转圈像没反应。 */
-    const doFetch = (url, opts) => fetchWithRetry((u, o) => fetchWithTimeout(fetch, u, o, 30000), url, opts);
+    /* 每请求 15 秒超时 + 自动重试退避：网络抖动自愈，挂住也不无限转圈。 */
+    const doFetch = (url, opts) => fetchWithRetry((u, o) => fetchWithTimeout(fetch, u, o, 15000), url, opts);
     const fetchRawText = async url => {
       const r = await doFetch(url, { headers });
-      if (!r.ok) throw httpSyncError('读取', r.status);
+      if (!r.ok) throw httpSyncError('读取', r.status, r.headers);
       return r.text();
     };
     try {
       const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
-      if (!r.ok) throw httpSyncError('读取', r.status);
+      if (!r.ok) throw httpSyncError('读取', r.status, r.headers);
       const gist = await r.json();
       const remote = await readGistState(gist, fetchRawText);
       const meta = syncMeta();
@@ -941,11 +964,21 @@ if (typeof document !== 'undefined') {
           method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        if (!w.ok) throw httpSyncError('写入', w.status);
+        if (!w.ok) throw httpSyncError('写入', w.status, w.headers);
+        /* 写后回读校验：远端内容与本机一致才报成功，不一致按失败排队重试。 */
+        const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
+        if (!vr.ok) throw httpSyncError('回读校验', vr.status, vr.headers);
+        const remoteAfter = await readGistState(await vr.json(), fetchRawText);
+        for (const k of MODULE_KEYS) {
+          const a = state.modules[k], b = remoteAfter && remoteAfter.modules ? remoteAfter.modules[k] : null;
+          if (moduleContentKey(a) !== moduleContentKey(b)) {
+            const err = new Error('写入后回读不一致，已排队自动重试'); err.kind = 'verify'; err.retryable = true; throw err;
+          }
+        }
       }
       saveConflictBackups(plan.conflicts);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
-      saveSyncMeta({ base: syncBaseOf(state), lastSyncAt: Date.now() });
+      saveSyncMeta({ base: syncBaseOf(state), lastSyncAt: Date.now(), failCount: 0, lastFailAt: 0, lastFailReason: '' });
       try {
         renderHome();
         /* 拉取/导入改了哪个已挂载模块，就失效并重挂哪个（不只当前视图），
@@ -976,7 +1009,17 @@ if (typeof document !== 'undefined') {
       setStatus(msg + limitTag());
       return true;
     } catch (e) {
-      setStatus('同步失败：' + errText(e) + limitTag());
+      const retryable = !e || e.retryable !== false;
+      const failCount = (syncMeta().failCount || 0) + 1;
+      saveSyncMeta({ failCount, lastFailAt: Date.now(), lastFailReason: errText(e) });
+      let nextText = '';
+      if (retryable) {
+        const delay = Math.min(300000, 30000 * Math.pow(2, Math.min(failCount - 1, 4)));
+        clearTimeout(syncRetryTimer);
+        syncRetryTimer = setTimeout(() => { gistSync(); }, delay);
+        nextText = ' · ' + Math.round(delay / 1000) + '秒后自动重试';
+      }
+      setStatus('同步失败：' + errText(e) + ' · ' + lastSyncText() + nextText + limitTag());
       return false;
     } finally {
       syncing = false;
@@ -1009,6 +1052,12 @@ if (typeof document !== 'undefined') {
       btn.disabled = false;
     }
   });
+  const retryBtn = $('btnRetrySync');
+  if (retryBtn) retryBtn.addEventListener('click', async () => {
+    retryBtn.disabled = true;
+    try { await gistSync(); } finally { retryBtn.disabled = false; }
+  });
+  window.addEventListener('online', () => { maybeSyncIfStale(); });
   $('btnCreateGist').addEventListener('click', async () => {
     if (!loaded) { setStatus('数据加载中，稍后再创建'); return; }
     const { token } = saveSettingsFromInputs();
@@ -1019,7 +1068,7 @@ if (typeof document !== 'undefined') {
     btn.disabled = true;
     setStatus('创建 Gist 中…');
     try {
-      const id = await createGist((u, o) => fetchWithTimeout(fetch, u, o, 30000), token, state);
+      const id = await createGist((u, o) => fetchWithTimeout(fetch, u, o, 15000), token, state);
       $('sGistId').value = id;
       localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token }));
       renderSyncState();
