@@ -3985,7 +3985,7 @@ function saveAcc(){
 }
 function delAcc(id){ if(!confirm('删除账户？'))return; S.accounts=S.accounts.filter(a=>a.id!==id); save(); renderAll(); }
 
-function xferAccounts(){ return (S.accounts||[]).filter(a=>!isFxAcc(a)&&!isInvestAcc(a)); }
+function xferAccounts(){ return (S.accounts||[]).filter(a=>!isFxAcc(a)); }
 function accOptionLabel(a){
   return esc(a.name)+'（'+money(availOf(a), accCurrency(a))+'）';
 }
@@ -4034,7 +4034,7 @@ function openTransfer(prefFrom){
 function transferCore(fromId,toId,amt,recv,date,note){
   const from=S.accounts.find(a=>a.id===fromId), to=S.accounts.find(a=>a.id===toId);
   if(!from||!to||fromId===toId||!(amt>0)) return null;
-  if(isInvestAcc(from)||isFxAcc(from)||isInvestAcc(to)||isFxAcc(to)) return null;
+  if(isFxAcc(from)||isFxAcc(to)) return null;
   if(cents(availOf(from))<cents(amt)) return null;
   const fc=accCurrency(from), tc=accCurrency(to);
   const got=roundMoney(recv!=null?recv:(fc===tc?amt:convertAmt(amt,fc,tc)));
