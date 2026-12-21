@@ -3106,7 +3106,10 @@ function renderGateFunding(){
     return s;
   };
   const openLegs=legs.filter(l=>gfHeldSize(l)>0 && !gfCloseByLeg(l.id));
-  const doneLegs=legs.filter(l=>!(gfHeldSize(l)>0 && !gfCloseByLeg(l.id)));
+  const doneLegs=legs.filter(l=>!(gfHeldSize(l)>0 && !gfCloseByLeg(l.id)))
+    .sort((a,b)=>{ const ca=gfCloseByLeg(a.id), cb=gfCloseByLeg(b.id);
+      const ta=ca&&isFinite(+ca.t)?+ca.t:-Infinity, tb=cb&&isFinite(+cb.t)?+cb.t:-Infinity;
+      return tb-ta; });
   if(legs.length){
     html+=`<div class="subtabs"><button type="button" class="subtab${gfView==='open'?' on':''}" onclick="WBAssetAct.setGfView('open')">未平仓（${openLegs.length}）</button><button type="button" class="subtab${gfView==='done'?' on':''}" onclick="WBAssetAct.setGfView('done')">已平仓（${doneLegs.length}）</button></div>`;
     if(gfView==='open'){
@@ -3605,9 +3608,13 @@ function histGroups(list){
   return order.map(g=>{
     let real=0, buyAmt=0, realCNY=0;
     g.items.forEach(it=>{ real+=+it.h.real||0; buyAmt+=+it.h.buyAmt||0; realCNY+=+it.h.realCNY||0; });
-    g.items.sort((a,b)=>String((a.h&&a.h.firstBuy)||'').localeCompare(String((b.h&&b.h.firstBuy)||'')));
+    g.items.sort((a,b)=>String((b.h&&b.h.lastSell)||'').localeCompare(String((a.h&&a.h.lastSell)||'')));
     return Object.assign(g, {real, buyAmt, realCNY, pct:buyAmt?real/buyAmt*100:null});
-  }).sort((a,b)=>b.realCNY-a.realCNY);
+  }).sort((a,b)=>{
+    const la=a.items.reduce((m,it)=>{const d=(it.h&&it.h.lastSell)||'';return d>m?d:m;},'');
+    const lb=b.items.reduce((m,it)=>{const d=(it.h&&it.h.lastSell)||'';return d>m?d:m;},'');
+    return lb.localeCompare(la);
+  });
 }
 function closedRoundStatsHTML(hist){
   const rounds=(hist||[]).map(it=>+it.h.realCNY||0);
@@ -3643,8 +3650,10 @@ function renderInvest(){
   S.positions.forEach(p=>{ if(!Array.isArray(p.trades)||!p.trades.length) recalcPos(p); });
   const match=p=> (!q || (p.name||'').toLowerCase().includes(q)||(p.symbol||'').toLowerCase().includes(q)||(p.symbolNorm||'').toLowerCase().includes(q))
     && (!ft || p.type===ft);
-  const openList=S.positions.filter(p=>(+p.qty||0)>1e-10 && match(p)).map(p=>({p,c:calcPos(p)}));
-  const doneList=S.positions.filter(p=>(+p.qty||0)<=1e-10 && Array.isArray(p.trades) && p.trades.length && match(p)).map(p=>({p,c:calcPos(p)}));
+  const lastTradeKey=p=>{ let k=''; (p.trades||[]).forEach(t=>{ const d=String(t.date||''); if(d>k) k=d; }); return k; };
+  const byRecent=(a,b)=>lastTradeKey(b.p).localeCompare(lastTradeKey(a.p));
+  const openList=S.positions.filter(p=>(+p.qty||0)>1e-10 && match(p)).map(p=>({p,c:calcPos(p)})).sort(byRecent);
+  const doneList=S.positions.filter(p=>(+p.qty||0)<=1e-10 && Array.isArray(p.trades) && p.trades.length && match(p)).map(p=>({p,c:calcPos(p)})).sort(byRecent);
   const pvTabs=byId('posViewTabs');
   if(pvTabs) pvTabs.innerHTML=`<button type="button" class="subtab${posView==='open'?' on':''}" onclick="WBAssetAct.setPosView('open')">未平仓（${openList.length}）</button><button type="button" class="subtab${posView==='done'?' on':''}" onclick="WBAssetAct.setPosView('done')">已平仓（${doneList.length}）</button>`;
   const closedView=posView==='done';
