@@ -504,11 +504,17 @@ async function accountRequest(fetchFn, path, opts) {
 }
 function createAccountChannel(fetchFn, account, opts) {
   const a = cleanAccount(account);
+  const o = opts || {};
   return {
     name: '账号',
+    /* workers.dev 域名在国内网络不稳定（2026-12-21 手机实测连不上，
+       R2 直连域名可达）。已配 R2 直连时账号通道与 R2 共用同一份
+       state.json，账号通道失败自动降级走 R2，不报部分成功、不刷重试。 */
+    degradable: !!o.degradable,
     async read() {
       const data = await accountRequest(fetchFn, '/state',
-        { token: a.token, step: '账号读取远端' });
+        { token: a.token, step: '账号读取远端',
+          timeoutMs: o.degradable ? 12000 : 30000 });
       if (data.state && !isValidStateShape(data.state)) {
         const err = new Error('账号读取远端失败（数据损坏）：远端数据形状不对，已中止同步，不会覆盖');
         err.kind = 'verify'; err.retryable = false; throw err;
@@ -1013,9 +1019,19 @@ async function runDualSync(deps) {
   }));
   const allOk = persistOk && results.every(r => r.readOk && r.writeOk);
   const anyOk = results.some(r => r.readOk && r.writeOk);
-  return { status: allOk ? 'ok' : (anyOk ? 'partial' : 'failed'),
-    baseAdvance: allOk, persistOk,
-    retryable: results.some(r => r.error && r.error.retryable !== false) || !persistOk,
+  /* 降级：可降级通道（账号，workers.dev 国内不稳）失败但其它通道
+     已同步同一份数据时，算同步成功、推进 base、不排队重试刷屏；
+     下次常规同步会再试账号通道。无其它通道成功时不降级。 */
+  const degraded = results.filter((r, i) =>
+    channels[i].degradable && !(r.readOk && r.writeOk)).map(r => r.name);
+  const coreOk = persistOk && results.every((r, i) =>
+    channels[i].degradable || (r.readOk && r.writeOk));
+  const okWithDegrade = !allOk && coreOk && anyOk && degraded.length > 0;
+  return { status: (allOk || okWithDegrade) ? 'ok' : (anyOk ? 'partial' : 'failed'),
+    baseAdvance: allOk || okWithDegrade, persistOk,
+    degraded: okWithDegrade ? degraded : [],
+    retryable: okWithDegrade ? false :
+      (results.some(r => r.error && r.error.retryable !== false) || !persistOk),
     state, pulled: merged.pulled, pushed: merged.pushed,
     conflicts: merged.conflicts, recovered: merged.recovered,
     imported, channels: results };
@@ -1026,7 +1042,9 @@ function formatDualSyncMessage(result, opts) {
   const o = opts || {};
   const time = o.time || new Date().toLocaleTimeString();
   const label = o.label || (k => k);
-  const names = result.channels.map(c => c.name).join(' + ');
+  const degraded = result.degraded || [];
+  const names = result.channels
+    .filter(c => degraded.indexOf(c.name) < 0).map(c => c.name).join(' + ');
   const errOf = c => (c.error && c.error.message) || String(c.error || '未知错误');
   if (result.status === 'ok') {
     let msg;
@@ -1037,13 +1055,16 @@ function formatDualSyncMessage(result, opts) {
       msg = '已阻止空数据覆盖，' + result.recovered.map(label).join('、') + '数据已保留/恢复（' + names + '）';
     } else if (result.pulled.length && result.channels.some(c => c.writeOk && !c.skipped)) {
       msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）并' +
-        (result.channels.length > 1 ? '多写' : '同步') + '（' + names + '）';
+        (names.indexOf(' + ') > 0 ? '多写' : '同步') + '（' + names + '）';
     } else if (result.pulled.length) {
       msg = '已拉取更新（' + result.pulled.map(label).join('、') + '）（' + names + '）';
     } else if (result.channels.some(c => c.writeOk && !c.skipped)) {
-      msg = result.channels.length > 1 ? '已多写同步（' + names + '）' : '已同步（' + names + '）';
+      msg = names.indexOf(' + ') > 0 ? '已多写同步（' + names + '）' : '已同步（' + names + '）';
     } else {
-      msg = result.channels.length > 1 ? '已同步，无变化（' + names + '）' : '已同步（' + names + '），无变化';
+      msg = names.indexOf(' + ') > 0 ? '已同步，无变化（' + names + '）' : '已同步（' + names + '），无变化';
+    }
+    if (degraded.length) {
+      msg += ' · ' + degraded.join('、') + '通道暂时连不上，已自动降级，数据未丢';
     }
     return msg + ' · ' + time;
   }
@@ -1795,7 +1816,8 @@ if (typeof document !== 'undefined') {
     setStatus('同步中…');
     try {
       const channels = [];
-      if (isAccountLoggedIn(s.account)) channels.push(createAccountChannel(fetch, s.account));
+      if (isAccountLoggedIn(s.account)) channels.push(createAccountChannel(fetch, s.account,
+        { degradable: isR2Configured(s.r2) }));
       if (isR2Configured(s.r2)) channels.push(createR2Channel(fetch, s.r2));
       let gistChannel = null;
       if (s.gistSync && s.gistId && s.token) {
