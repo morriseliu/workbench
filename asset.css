@@ -205,6 +205,13 @@
 /* 日历 / 支出日历 */
 .mod-asset .cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center}
 .mod-asset .cal-h{font-size:11px;color:var(--muted);padding:4px 0}
+.mod-asset .cal-month{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin:2px 0 10px;padding:10px 12px;border-radius:12px;background:rgba(120,140,180,.08)}
+.mod-asset .cal-month-main{display:flex;align-items:baseline;gap:10px;min-width:0}
+.mod-asset .cal-month-lab{font-size:13px;color:var(--muted)}
+.mod-asset .cal-month-v{font-size:20px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+.mod-asset .cal-month-days{display:flex;align-items:baseline;gap:6px;font-size:13px;font-weight:600;white-space:nowrap}
+.mod-asset .cal-month-sep{color:var(--muted)}
+@media (max-width:480px){.mod-asset .cal-month{padding:8px 10px}.mod-asset .cal-month-v{font-size:18px}.mod-asset .cal-month-days{font-size:12px}}
 .mod-asset .cal-d{padding:6px 2px;border-radius:12px;font-size:13px;cursor:pointer;min-height:42px;min-width:0;overflow-wrap:anywhere}
 .mod-asset .cal-d div{font-size:9px;font-weight:500;line-height:1.15;overflow-wrap:anywhere}
 .mod-asset .cal-d.has{font-weight:700}
