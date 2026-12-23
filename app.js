@@ -506,7 +506,7 @@ function createAccountChannel(fetchFn, account, opts) {
   const a = cleanAccount(account);
   const o = opts || {};
   return {
-    name: '账号',
+    name: '账号→R2桶',
     /* workers.dev 域名在国内网络不稳定（2026-12-21 手机实测连不上，
        R2 直连域名可达）。已配 R2 直连时账号通道与 R2 共用同一份
        state.json，账号通道失败自动降级走 R2，不报部分成功、不刷重试。 */
@@ -883,7 +883,7 @@ function createGistChannel(fetchFn, gistId, token, opts) {
 function createR2Channel(fetchFn, cfg, opts) {
   const o = opts || {};
   return {
-    name: 'R2',
+    name: 'R2直连',
     /* 与账号通道共用同一份 state.json：任一通即已同步，另一条失败
        自动降级（2026-12-23 修复：此前只有账号可降级，R2 域名连不上
        时哪怕账号通了也报部分成功；电脑没登录账号+Gist 关时更只剩
@@ -1097,9 +1097,15 @@ function formatDualSyncMessage(result, opts) {
     } else {
       msg = names.indexOf(' + ') > 0 ? '已同步，无变化（' + names + '）' : '已同步（' + names + '），无变化';
     }
-    if (degraded.length) {
-      msg += ' · ' + degraded.join('、') + '通道暂时连不上，已自动降级，数据未丢';
-    }
+    /* 如实逐通道显示通断，不掩盖（Liu 2026-12-23 明确要求）：
+       账号→R2桶 通 = 数据已进 R2 桶（10GB）；R2直连 是浏览器直连
+       r2.cloudflarestorage.com 的另一条路，断了单独标 ✗ 和原因。 */
+    const chanLine = result.channels.map(c => {
+      if (c.readOk && c.writeOk) return c.name + '✓';
+      return c.name + '✗(' + errOf(c) + ')';
+    }).join(' · ');
+    msg += ' · 通道：' + chanLine;
+    if (degraded.length) msg += ' · 数据已存通的通道，未丢';
     return msg + ' · ' + time;
   }
   const okNames = result.channels.filter(c => c.readOk && c.writeOk).map(c => c.name);
