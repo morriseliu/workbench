@@ -736,7 +736,8 @@ async function r2HeadObject(fetchFn, cfg, key, step, opts) {
 }
 async function r2PutObject(fetchFn, cfg, key, body, step, opts) {
   const r = await r2Request(fetchFn, cfg, 'PUT', key, body, step || 'R2 写入远端',
-    Object.assign({ timeoutMs: 60000 }, opts || {}));
+    Object.assign({}, opts || {},
+      { timeoutMs: Math.max(60000, (opts && opts.timeoutMs) || 0) }));
   if (!r.ok) throw r2HttpError(step || 'R2 写入远端', r.status, await r.text().catch(() => ''));
   return { etag: r.headers && r.headers.get ? r.headers.get('etag') : null };
 }
@@ -829,6 +830,7 @@ function createGistChannel(fetchFn, gistId, token, opts) {
   let gist = null;
   return {
     name: 'Gist',
+    degradable: !!o.degradable,
     legacyContext: () => gist ? { gist, fetchRawText } : null,
     async read() {
       const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(id),
@@ -879,9 +881,16 @@ function createGistChannel(fetchFn, gistId, token, opts) {
   };
 }
 function createR2Channel(fetchFn, cfg, opts) {
+  const o = opts || {};
   return {
     name: 'R2',
-    read: () => r2ReadState(fetchFn, cfg, opts),
+    /* 与账号通道共用同一份 state.json：任一通即已同步，另一条失败
+       自动降级（2026-12-23 修复：此前只有账号可降级，R2 域名连不上
+       时哪怕账号通了也报部分成功；电脑没登录账号+Gist 关时更只剩
+       R2 单通道，一断全断）。 */
+    degradable: !!o.degradable,
+    read: () => r2ReadState(fetchFn, cfg,
+      o.degradable ? Object.assign({}, o, { timeoutMs: o.timeoutMs || 15000 }) : o),
     write: (state, ctx) => r2WriteState(fetchFn, cfg, state,
       Object.assign({}, opts || {}, { prevRemote: ctx && ctx.prevRemote, conflicts: (ctx && ctx.conflicts) || [] }))
   };
@@ -970,6 +979,27 @@ function channelNeedsWrite(merged, remote, forceModules) {
   return false;
 }
 
+/* 旧副本防回滚守卫：某通道的远端模块比 base（上次成功同步版本）还旧，
+   说明这份副本漏了上次同步（当时该通道没通），绝不能让它把本机拉回
+   旧版——把该模块替换成本机版本参与合并，合并后 channelNeedsWrite
+   会判定需要写入，下轮把这份旧副本补齐。这是「任一通道通即算同步
+   成功、base 可推进」的前提。base 未知时不守卫（首次同步走冲突逻辑）。 */
+function guardStaleRemote(remote, local, base) {
+  if (!remote || !remote.modules || !base) return remote;
+  let changed = false;
+  const modules = Object.assign({}, remote.modules);
+  for (const k of Object.keys(modules)) {
+    const baseAt = typeof base[k] === 'number' ? base[k] : null;
+    const rAt = modules[k] && typeof modules[k].updatedAt === 'number'
+      ? modules[k].updatedAt : 0;
+    if (baseAt !== null && rAt < baseAt) {
+      modules[k] = (local && local.modules && local.modules[k]) || modules[k];
+      changed = true;
+    }
+  }
+  return changed ? Object.assign({}, remote, { modules }) : remote;
+}
+
 /* 双通道同步编排（浏览器与模拟测试共用同一份逻辑）。
    deps: { local, base, channels:[{name,read,write}], setLocal(state),
      persist():Promise<bool>, savePreSyncBackup(local), saveConflictBackups(conflicts),
@@ -979,8 +1009,12 @@ function channelNeedsWrite(merged, remote, forceModules) {
 async function runDualSync(deps) {
   const channels = deps.channels || [];
   const reads = await Promise.all(channels.map(async ch => {
-    try { return { ch, ok: true, remote: await ch.read(), error: null }; }
-    catch (e) { return { ch, ok: false, remote: undefined, error: e }; }
+    try {
+      const remote = await ch.read();
+      const guarded = guardStaleRemote(remote, deps.local, deps.base || null);
+      return { ch, ok: true, remote: guarded,
+        staleGuarded: guarded !== remote, error: null };
+    } catch (e) { return { ch, ok: false, remote: undefined, error: e }; }
   }));
   const results = reads.map(r => ({ name: r.ch.name, readOk: r.ok,
     writeOk: false, skipped: false, error: r.error || null }));
@@ -1007,7 +1041,7 @@ async function runDualSync(deps) {
   const forceModules = merged.conflicts.map(c => c.module).concat(imported);
   await Promise.all(reads.map(async (r, i) => {
     if (!r.ok) return; /* 读失败的通道绝不盲写 */
-    const need = merged.conflicts.length > 0 ||
+    const need = merged.conflicts.length > 0 || r.staleGuarded ||
       channelNeedsWrite(state, r.remote, forceModules);
     if (!need) { results[i].writeOk = true; results[i].skipped = true; return; }
     try {
@@ -1019,9 +1053,9 @@ async function runDualSync(deps) {
   }));
   const allOk = persistOk && results.every(r => r.readOk && r.writeOk);
   const anyOk = results.some(r => r.readOk && r.writeOk);
-  /* 降级：可降级通道（账号，workers.dev 国内不稳）失败但其它通道
-     已同步同一份数据时，算同步成功、推进 base、不排队重试刷屏；
-     下次常规同步会再试账号通道。无其它通道成功时不降级。 */
+  /* 降级：可降级通道失败但至少一条通道已同步成功时，算同步成功、
+     推进 base、不排队重试刷屏；下次常规同步再试失败通道，旧副本由
+     guardStaleRemote 防回滚并强制补写。无任何通道成功时不降级。 */
   const degraded = results.filter((r, i) =>
     channels[i].degradable && !(r.readOk && r.writeOk)).map(r => r.name);
   const coreOk = persistOk && results.every((r, i) =>
@@ -1187,7 +1221,7 @@ if (typeof module !== 'undefined' && module.exports) {
     stateSizeInfo, formatStateSize, sigv4Headers, r2ObjectUrl, parseS3Error, r2HttpError,
     r2Request, r2GetObject, r2HeadObject, r2PutObject, r2ReadState, r2WriteState,
     testR2Connection, conflictBackupKey, createGistChannel, createR2Channel,
-    mergeDualRemotes, mergeMultiRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage, gistSyncEnabled,
+    mergeDualRemotes, mergeMultiRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage, gistSyncEnabled, guardStaleRemote,
     ACCOUNT_API, cleanAccount, isAccountLoggedIn, accountRequest, createAccountChannel };
 }
 
@@ -1815,13 +1849,24 @@ if (typeof document !== 'undefined') {
     syncing = true;
     setStatus('同步中…');
     try {
+      /* 多通道任一通即同步成功（2026-12-23 根治）：账号与 R2 共用同一
+         state.json，Gist 是独立副本但有旧副本防回滚守卫。两条以上通道
+         时全部可降级；只剩单通道时失败照常报错。
+         Gist 开关关着但已配置时不参与常规同步，只在主通道全失败时作
+         应急通道（见下方），避免再出现单通道一断全断。 */
+      const gistConfigured = !!(s.gistId && s.token);
+      const multi = (isAccountLoggedIn(s.account) ? 1 : 0) +
+        (isR2Configured(s.r2) ? 1 : 0) +
+        (s.gistSync && gistConfigured ? 1 : 0) > 1;
       const channels = [];
       if (isAccountLoggedIn(s.account)) channels.push(createAccountChannel(fetch, s.account,
-        { degradable: isR2Configured(s.r2) }));
-      if (isR2Configured(s.r2)) channels.push(createR2Channel(fetch, s.r2));
+        { degradable: multi }));
+      if (isR2Configured(s.r2)) channels.push(createR2Channel(fetch, s.r2,
+        { degradable: multi }));
       let gistChannel = null;
-      if (s.gistSync && s.gistId && s.token) {
-        gistChannel = createGistChannel(fetch, s.gistId, s.token);
+      if (s.gistSync && gistConfigured) {
+        gistChannel = createGistChannel(fetch, s.gistId, s.token,
+          { degradable: multi });
         channels.push(gistChannel);
       }
       const result = await runDualSync({
@@ -1837,6 +1882,27 @@ if (typeof document !== 'undefined') {
           return legacy ? importLegacyFromGist(legacy.gist, legacy.fetchRawText) : [];
         }
       });
+      /* 应急通道：主通道全失败且 Gist 已配置但开关关着时，用 Gist 兜底
+         保存本机数据（旧副本守卫防回滚）。应急成功不推进 base——主通道
+         副本还旧着，推进 base 会让下次主通道同步误判；改为 2 分钟后
+         自动重试主通道补齐。状态如实标注应急，不冒充主通道成功。 */
+      let emergencyOk = false;
+      if (result.status !== 'ok' && !s.gistSync && gistConfigured) {
+        try {
+          const emChannel = createGistChannel(fetch, s.gistId, s.token);
+          const em = await runDualSync({
+            local: state, base: syncMeta().base || null,
+            channels: [emChannel],
+            setLocal: next => { state = next; },
+            persist, savePreSyncBackup, saveConflictBackups
+          });
+          emergencyOk = em.status === 'ok';
+          if (emergencyOk) {
+            result.pulled = Array.from(new Set(result.pulled.concat(em.pulled)));
+            result.imported = result.imported.concat(em.imported);
+          }
+        } catch (e) { emergencyOk = false; }
+      }
       const label = k => (NAV.find(n => n.id === k) || {}).label || k;
       if (result.status === 'ok') {
         saveSyncMeta({ base: syncBaseOf(state), lastSyncAt: Date.now(),
@@ -1857,17 +1923,28 @@ if (typeof document !== 'undefined') {
         const reason = result.channels.filter(c => c.error)
           .map(c => c.name + '：' + errText(c.error)).join('；');
         saveSyncMeta({ failCount, lastFailAt: Date.now(), lastFailReason: reason });
-        if (result.retryable) {
-          const delay = Math.min(300000, 30000 * Math.pow(2, Math.min(failCount - 1, 4)));
+        if (emergencyOk || result.retryable) {
+          const delay = emergencyOk ? 120000 :
+            Math.min(300000, 30000 * Math.pow(2, Math.min(failCount - 1, 4)));
           clearTimeout(syncRetryTimer);
           syncRetryTimer = setTimeout(() => { syncNow(); }, delay);
-          retryText = ' · ' + Math.round(delay / 1000) + '秒后自动重试';
+          retryText = ' · ' + Math.round(delay / 1000) + '秒后自动重试主通道';
         } else {
           retryText = ' · 修好配置后点「立即同步」';
         }
       }
+      if (emergencyOk) {
+        const badNames = result.channels.filter(c => !(c.readOk && c.writeOk))
+          .map(c => c.name).join('、');
+        setStatus('已同步（Gist 应急通道）· ' + badNames +
+          '暂时连不上，数据已兜底保存未丢' + retryText + limitTag());
+        return true;
+      }
+      const singleHint = channels.length === 1 && !gistConfigured &&
+        !isAccountLoggedIn(s.account)
+        ? ' · 当前只有一条同步通道，在设置里登录账号可多一条备用通道' : '';
       setStatus(formatDualSyncMessage(result,
-        { label, lastSyncText: lastSyncText(), retryText }) + limitTag());
+        { label, lastSyncText: lastSyncText(), retryText }) + singleHint + limitTag());
       return result.status === 'ok';
     } catch (e) {
       setStatus('同步失败：' + errText(e) + ' · ' + lastSyncText() + limitTag());
