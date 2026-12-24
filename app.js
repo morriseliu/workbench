@@ -557,6 +557,27 @@ async function accountRequest(fetchFn, path, opts) {
   }
   return data;
 }
+/* 登录自动重试：workers.dev 域名国内时通时断（2026-12-21/24 手机实测），
+   一次连不上不等于服务器挂了。只重试网络/服务端错误，密码错（401）
+   立刻报不重试。登录幂等可安全重试；注册不走这里（防重复注册误报）。 */
+async function accountLoginWithRetry(fetchFn, body, opts) {
+  const o = opts || {};
+  const maxAttempts = o.maxAttempts || 5;
+  const sleepFn = o.sleepFn || (ms => new Promise(r => setTimeout(r, ms)));
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await accountRequest(fetchFn, '/auth/login',
+        { method: 'POST', body, step: '登录', timeoutMs: o.timeoutMs || 8000 });
+    } catch (e) {
+      lastErr = e;
+      if (!e.retryable || attempt === maxAttempts) throw e;
+      if (o.onRetry) o.onRetry(attempt + 1, maxAttempts, e);
+      await sleepFn(Math.min(1000 * Math.pow(2, attempt - 1), 8000));
+    }
+  }
+  throw lastErr;
+}
 function createAccountChannel(fetchFn, account, opts) {
   const a = cleanAccount(account);
   const o = opts || {};
@@ -1271,7 +1292,7 @@ if (typeof module !== 'undefined' && module.exports) {
     r2Request, r2GetObject, r2HeadObject, r2PutObject, r2ReadState, r2WriteState,
     testR2Connection, conflictBackupKey, createGistChannel, createR2Channel,
     mergeDualRemotes, mergeMultiRemotes, channelNeedsWrite, runDualSync, snapshotState, verifyReadback, canonicalStringify, formatDualSyncMessage, gistSyncEnabled, guardStaleRemote,
-    ACCOUNT_API, cleanAccount, isAccountLoggedIn, accountRequest, createAccountChannel };
+    ACCOUNT_API, cleanAccount, isAccountLoggedIn, accountRequest, accountLoginWithRetry, createAccountChannel };
 }
 
 if (typeof document !== 'undefined') {
@@ -1726,8 +1747,12 @@ if (typeof document !== 'undefined') {
     try {
       const body = { username, password };
       if (kind === 'register') body.setupCode = $('sAcctCode').value.trim();
-      const data = await accountRequest(fetch, '/auth/' + kind,
-        { method: 'POST', body, step: kind === 'register' ? '注册' : '登录' });
+      const data = kind === 'register'
+        ? await accountRequest(fetch, '/auth/register',
+            { method: 'POST', body, step: '注册' })
+        : await accountLoginWithRetry(fetch, body, {
+            onRetry: (n, max) => setStatus('登录连不上账号服务器（域名时通时断），自动重试第 ' + n + '/' + max + ' 次…')
+          });
       saveSettingsFromInputs();
       saveAccountSession({ username: data.username, token: data.token, expiresAt: data.expiresAt });
       $('sAcctPass').value = '';
@@ -1735,7 +1760,10 @@ if (typeof document !== 'undefined') {
       setStatus('已登录 · ' + data.username + '，正在同步');
       await syncNow();
     } catch (e) {
-      setStatus(errText(e));
+      const still = isAccountLoggedIn(settings().account);
+      setStatus(errText(e) + (still
+        ? '。本机登录态仍有效，数据照常同步，不用重复登录'
+        : '。数据在本机安全，R2 直连/Gist 通道照常同步，稍后再登录'));
     } finally {
       btn.disabled = false;
     }
