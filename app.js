@@ -94,10 +94,65 @@ function mergeState(a, b) {
      绝不静默整份覆盖。
    - base 未知（首次同步/升级后第一次）：退回按 updatedAt 新者胜，
      此时 updatedAt 已只认真实编辑，不再被行情刷新污染。 */
+/* 内容键：键序无关的规范序列化。同一份内容经不同通道/版本写读后
+   键序可能不同，按原始 JSON.stringify 比会误报不一致（2026-12-24）。 */
+function canonicalStringify(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    return '[' + v.map(x => x === undefined ? 'null' : canonicalStringify(x)).join(',') + ']';
+  }
+  const parts = [];
+  for (const k of Object.keys(v).sort()) {
+    if (v[k] === undefined) continue;
+    parts.push(JSON.stringify(k) + ':' + canonicalStringify(v[k]));
+  }
+  return '{' + parts.join(',') + '}';
+}
 function moduleContentKey(m) {
   if (!m) return '';
   const c = Object.assign({}, m); delete c.updatedAt;
-  return JSON.stringify(c);
+  return canonicalStringify(c);
+}
+/* 同步写入快照：合并结果与全局 state 是同一对象，写入期间行情刷新
+   （cache 保存）或用户编辑会把模块对象换掉，PUT 发的是旧内容、
+   回读却拿新内容比对，必然误报「回读不一致」（2026-12-24 手机实测，
+   资产页开着刷行情时高发）。写通道一律写快照、比快照。 */
+function snapshotState(state) {
+  return JSON.parse(JSON.stringify(state || emptyState()));
+}
+/* 回读判定：ok=一致；concurrent-newer=不一致的模块远端 updatedAt 都
+   比写入的更新（另一台设备刚写了新版，数据没丢，下轮同步拉取合并，
+   不算失败）；mismatch=真不一致（远端更旧/同版不同内容）。 */
+function verifyReadback(written, after) {
+  let concurrentNewer = false;
+  for (const k of MODULE_KEYS) {
+    const a = written && written.modules ? written.modules[k] : null;
+    const b = after && after.modules ? after.modules[k] : null;
+    if (moduleContentKey(a) === moduleContentKey(b) &&
+        ((a && a.updatedAt) || 0) === ((b && b.updatedAt) || 0)) continue;
+    if (b && !moduleIsEmpty(k, b) &&
+        ((b.updatedAt || 0) > ((a && a.updatedAt) || 0))) {
+      concurrentNewer = true; continue;
+    }
+    return 'mismatch';
+  }
+  return concurrentNewer ? 'concurrent-newer' : 'ok';
+}
+const defaultSleep = ms => new Promise(r => setTimeout(r, ms));
+/* 回读校验统一入口：不一致先隔 1.2 秒重读一次（并行通道/另一设备
+   的写入可能刚落地），重读仍真不一致才报错排队全量重同步合并，
+   绝不盲目重写覆盖。返回 { concurrentNewer }。 */
+async function verifyChannelWrite(channelName, written, readAfter, sleepFn) {
+  let verdict = verifyReadback(written, await readAfter());
+  if (verdict === 'mismatch') {
+    await (sleepFn || defaultSleep)(1200);
+    verdict = verifyReadback(written, await readAfter());
+  }
+  if (verdict === 'mismatch') {
+    const err = new Error(channelName + '回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
+    err.kind = 'verify'; err.retryable = true; throw err;
+  }
+  return { concurrentNewer: verdict === 'concurrent-newer' };
 }
 function planSync(local, remote, base) {
   const out = emptyState();
@@ -522,21 +577,15 @@ function createAccountChannel(fetchFn, account, opts) {
       return data.state || null;
     },
     async write(state, ctx) {
+      const snap = snapshotState(state);
       await accountRequest(fetchFn, '/state', {
         method: 'PUT', token: a.token, step: '账号写入远端', timeoutMs: 60000,
-        body: { state, prevRemote: (ctx && ctx.prevRemote) || null,
+        body: { state: snap, prevRemote: (ctx && ctx.prevRemote) || null,
           conflicts: (ctx && ctx.conflicts) || [] }
       });
-      /* 回读校验与其它通道同一口径：读回逐模块比对，不一致不报成功。 */
-      const after = await this.read();
-      for (const k of MODULE_KEYS) {
-        const x = state.modules[k], y = after && after.modules ? after.modules[k] : null;
-        if (moduleContentKey(x) !== moduleContentKey(y)) {
-          const err = new Error('账号回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
-          err.kind = 'verify'; err.retryable = true; throw err;
-        }
-      }
-      return true;
+      /* 回读校验与其它通道同一口径：比写入快照（不是活对象），
+         跨设备新版不误报，真不一致重读一次仍不一致才报错。 */
+      return verifyChannelWrite('账号', snap, () => this.read(), o.sleepFn);
     }
   };
 }
@@ -766,7 +815,8 @@ function conflictBackupKey(c) {
    备份写失败就中止，绝不在没有退路时覆盖。 */
 async function r2WriteState(fetchFn, cfg, state, opts) {
   const o = opts || {};
-  if (o.prevRemote && JSON.stringify(o.prevRemote) !== JSON.stringify(state)) {
+  const snap = snapshotState(state);
+  if (o.prevRemote && JSON.stringify(o.prevRemote) !== JSON.stringify(snap)) {
     await r2PutObject(fetchFn, cfg, R2_PREV_KEY, JSON.stringify(o.prevRemote),
       'R2 写入同步前备份', o);
   }
@@ -775,17 +825,8 @@ async function r2WriteState(fetchFn, cfg, state, opts) {
       JSON.stringify({ module: c.module, kept: c.kept, at: Date.now(), data: c.loser }),
       'R2 写入冲突备份', o);
   }
-  await r2PutObject(fetchFn, cfg, R2_STATE_KEY, JSON.stringify(state), 'R2 写入远端', o);
-  const after = await r2ReadState(fetchFn, cfg, o);
-  for (const k of MODULE_KEYS) {
-    const a = state.modules[k], b = after && after.modules ? after.modules[k] : null;
-    if (moduleContentKey(a) !== moduleContentKey(b) ||
-        ((a && a.updatedAt) || 0) !== ((b && b.updatedAt) || 0)) {
-      const err = new Error('R2 回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
-      err.kind = 'verify'; err.retryable = true; throw err;
-    }
-  }
-  return true;
+  await r2PutObject(fetchFn, cfg, R2_STATE_KEY, JSON.stringify(snap), 'R2 写入远端', o);
+  return verifyChannelWrite('R2 ', snap, () => r2ReadState(fetchFn, cfg, o), o.sleepFn);
 }
 /* 测试 R2 连接：HEAD 探活，404 再 GET 分辨 bucket 不存在还是还没数据。单次不重试。 */
 async function testR2Connection(fetchFn, cfg, opts) {
@@ -840,8 +881,9 @@ function createGistChannel(fetchFn, gistId, token, opts) {
       return readGistState(gist, fetchRawText);
     },
     async write(state, ctx) {
+      const snap = snapshotState(state);
       const conflicts = (ctx && ctx.conflicts) || [];
-      const payload = buildGistWritePayload(state,
+      const payload = buildGistWritePayload(snap,
         Object.keys((gist && gist.files) || {}), (gist && gist.files) || {});
       for (const c of conflicts) {
         const loserAt = c.loser && typeof c.loser.updatedAt === 'number' ? c.loser.updatedAt : 0;
@@ -865,18 +907,12 @@ function createGistChannel(fetchFn, gistId, token, opts) {
         if (batches.length <= 1) throw e;
         for (const b of batches) await patchOnce(b);
       }
-      const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(id),
-        { headers }, 'Gist 回读校验');
-      if (!vr.ok) throw httpSyncError('Gist 回读校验', vr.status, vr.headers);
-      const remoteAfter = await readGistState(await vr.json(), fetchRawText);
-      for (const k of MODULE_KEYS) {
-        const a = state.modules[k], b = remoteAfter && remoteAfter.modules ? remoteAfter.modules[k] : null;
-        if (moduleContentKey(a) !== moduleContentKey(b)) {
-          const err = new Error('Gist 回读校验失败：写入后读回的内容与本机不一致，已排队自动重试');
-          err.kind = 'verify'; err.retryable = true; throw err;
-        }
-      }
-      return true;
+      return verifyChannelWrite('Gist ', snap, async () => {
+        const vr = await doFetch('https://api.github.com/gists/' + encodeURIComponent(id),
+          { headers }, 'Gist 回读校验');
+        if (!vr.ok) throw httpSyncError('Gist 回读校验', vr.status, vr.headers);
+        return readGistState(await vr.json(), fetchRawText);
+      }, o.sleepFn);
     }
   };
 }
@@ -1039,14 +1075,19 @@ async function runDualSync(deps) {
     try { persistOk = await deps.persist() !== false; } catch (e) { persistOk = false; }
   }
   const forceModules = merged.conflicts.map(c => c.module).concat(imported);
+  /* 写快照不写活对象：写入期间行情刷新/用户编辑会换掉全局 state 的
+     模块对象，活对象回读比对必然误报（2026-12-24 根因）。 */
+  const writeState = snapshotState(state);
   await Promise.all(reads.map(async (r, i) => {
     if (!r.ok) return; /* 读失败的通道绝不盲写 */
     const need = merged.conflicts.length > 0 || r.staleGuarded ||
-      channelNeedsWrite(state, r.remote, forceModules);
+      channelNeedsWrite(writeState, r.remote, forceModules);
     if (!need) { results[i].writeOk = true; results[i].skipped = true; return; }
     try {
-      await r.ch.write(state, { conflicts: merged.conflicts, prevRemote: r.remote, imported });
+      const wr = await r.ch.write(writeState,
+        { conflicts: merged.conflicts, prevRemote: r.remote, imported });
       results[i].writeOk = true;
+      if (wr && wr.concurrentNewer) results[i].concurrentNewer = true;
     } catch (e) {
       results[i].error = e;
     }
@@ -1101,7 +1142,9 @@ function formatDualSyncMessage(result, opts) {
        账号→R2桶 通 = 数据已进 R2 桶（10GB）；R2直连 是浏览器直连
        r2.cloudflarestorage.com 的另一条路，断了单独标 ✗ 和原因。 */
     const chanLine = result.channels.map(c => {
-      if (c.readOk && c.writeOk) return c.name + '✓';
+      if (c.readOk && c.writeOk) {
+        return c.name + '✓' + (c.concurrentNewer ? '（另一台设备刚写了新版，马上拉取）' : '');
+      }
       return c.name + '✗(' + errOf(c) + ')';
     }).join(' · ');
     msg += ' · 通道：' + chanLine;
@@ -1227,7 +1270,7 @@ if (typeof module !== 'undefined' && module.exports) {
     stateSizeInfo, formatStateSize, sigv4Headers, r2ObjectUrl, parseS3Error, r2HttpError,
     r2Request, r2GetObject, r2HeadObject, r2PutObject, r2ReadState, r2WriteState,
     testR2Connection, conflictBackupKey, createGistChannel, createR2Channel,
-    mergeDualRemotes, mergeMultiRemotes, channelNeedsWrite, runDualSync, formatDualSyncMessage, gistSyncEnabled, guardStaleRemote,
+    mergeDualRemotes, mergeMultiRemotes, channelNeedsWrite, runDualSync, snapshotState, verifyReadback, canonicalStringify, formatDualSyncMessage, gistSyncEnabled, guardStaleRemote,
     ACCOUNT_API, cleanAccount, isAccountLoggedIn, accountRequest, createAccountChannel };
 }
 
@@ -1923,6 +1966,11 @@ if (typeof document !== 'undefined') {
           if (mounted[name]) mountModule(name, false, true);
         }
       } catch (e) { /* 渲染异常不把同步结果报反 */ }
+      /* 另一台设备刚写了新版：本轮算同步成功，5 秒后再同步一轮拉取合并。 */
+      if (result.status === 'ok' && result.channels.some(c => c.concurrentNewer)) {
+        clearTimeout(syncRetryTimer);
+        syncRetryTimer = setTimeout(() => { syncNow(); }, 5000);
+      }
       let retryText = '';
       if (result.status !== 'ok') {
         const failCount = (syncMeta().failCount || 0) + 1;
